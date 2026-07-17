@@ -8,6 +8,14 @@
 #include <cstdint>
 #include <variant>
 
+#if defined(_MSC_VER)
+#define LUAX_FORCE_INLINE __forceinline
+#elif defined(__GNUC__) || defined(__clang__)
+#define LUAX_FORCE_INLINE inline __attribute__((always_inline))
+#else
+#define LUAX_FORCE_INLINE inline
+#endif
+
 // Forward declarations for types used in LuaValue
 class LuaObject;
 struct LuaCallable;
@@ -57,8 +65,8 @@ class LuaRefCounted {
     mutable int ref_count{0};
 public:
     virtual ~LuaRefCounted() = default;
-    void retain() const { ++ref_count; }
-    void release() const {
+    LUAX_FORCE_INLINE void retain() const { ++ref_count; }
+    LUAX_FORCE_INLINE void release() const {
         if (--ref_count == 0) {
             delete this;
         }
@@ -69,7 +77,7 @@ public:
 class LuaValue {
     uint64_t data;
 
-    inline void retain() const {
+    LUAX_FORCE_INLINE void retain() const {
         if (data < NAN_MASK) return;
         uint64_t tag = data & TAG_MASK;
         if (tag >= TAG_STRING && tag <= TAG_CORO) {
@@ -80,7 +88,7 @@ class LuaValue {
         }
     }
 
-    inline void release() const {
+    LUAX_FORCE_INLINE void release() const {
         if (data < NAN_MASK) return;
         uint64_t tag = data & TAG_MASK;
         if (tag >= TAG_STRING && tag <= TAG_CORO) {
@@ -146,7 +154,7 @@ public:
         return *this;
     }
 
-    size_t index() const {
+    LUAX_FORCE_INLINE size_t index() const {
         if (data < NAN_MASK) return INDEX_DOUBLE;
         static constexpr uint8_t tag_to_index[8] = {
             INDEX_NIL,        // 0xFFF8
@@ -161,7 +169,7 @@ public:
         return tag_to_index[(data >> 48) - 0xFFF8];
     }
 
-    bool is_nil() const { return (data & TAG_MASK) == TAG_NIL; }
+    LUAX_FORCE_INLINE bool is_nil() const { return (data & TAG_MASK) == TAG_NIL; }
     
     template <typename T> T get() const;
     template <typename T> const T* get_if() const {
@@ -172,7 +180,7 @@ public:
     bool operator==(const LuaValue& other) const;
     bool operator!=(const LuaValue& other) const { return !(*this == other); }
 
-    uint64_t raw_data() const { return data; }
+    LUAX_FORCE_INLINE uint64_t raw_data() const { return data; }
     static LuaValue from_raw(uint64_t d) { LuaValue v; v.data = d; return v; }
 };
 
@@ -208,9 +216,9 @@ template <> LuaCoroutine* LuaValue::get<LuaCoroutine*>() const;
 template <> LuaCFunction LuaValue::get<LuaCFunction>() const;
 
 // Basic template getters for primitives (no dependencies)
-template <> inline bool LuaValue::get<bool>() const { return data & 1; }
+template <> LUAX_FORCE_INLINE bool LuaValue::get<bool>() const { return data & 1; }
 
-template <> inline long long LuaValue::get<long long>() const {
+template <> LUAX_FORCE_INLINE long long LuaValue::get<long long>() const {
     if ((data & TAG_MASK) == TAG_INTEGER) {
         uint64_t payload = data & PAYLOAD_MASK;
         if (payload & (1ULL << 47)) payload |= TAG_MASK; // Sign extend
@@ -252,4 +260,3 @@ namespace std {
 }
 
 #endif // LUA_VALUE_HPP
-

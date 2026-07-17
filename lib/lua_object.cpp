@@ -11,6 +11,10 @@
 #include "coroutine.hpp" // Ensure full definition of LuaCoroutine is available
 #include <unordered_set>
 
+static std::atomic<uint64_t> next_layout_version{1};
+
+LuaObject::LuaObject() : layout_version(next_layout_version.fetch_add(1, std::memory_order_relaxed)) {}
+
 const std::string* intern_string_ptr(std::string_view sv);
 
 // ==========================================
@@ -194,7 +198,25 @@ void LuaObject::set(std::string_view key, const LuaValue& value) {
 
 void LuaObject::set_metatable(LuaObject* mt) {
 	metatable = mt;
+	++layout_version;
 	invalidate_metamethods();
+}
+
+LuaValue LuaMemberCache::get_slow(LuaObject* base) {
+	object = nullptr;
+	value = nullptr;
+	if (!base) return LuaValue();
+
+	LuaValue result = base->get_item(key);
+	LuaValue* own = base->find_prop(key);
+	if (own && !own->is_nil()) {
+		object = base;
+		value = own;
+		object_version = base->layout_version;
+		metatable = base->metatable;
+		metatable_version = metatable ? metatable->layout_version : 0;
+	}
+	return result;
 }
 
 LuaValue LuaObject::get_item_internal(const LuaValue& key, int depth) {
@@ -240,6 +262,7 @@ LuaValue LuaObject::get_item_internal(const LuaValue& key, int depth) {
 }
 
 void LuaObject::set_item(const LuaValue& key, const LuaValue& value) {
+	++layout_version;
 	long long idx = -1;
 	bool is_int = false;
 
@@ -303,6 +326,7 @@ void LuaObject::set_item(const LuaValue& key, const LuaValue& value) {
 }
 
 void LuaObject::set_item(std::string_view key, const LuaValue& value) {
+	++layout_version;
 	// Simplified set_item
 	bool key_exists = find_prop(key) != nullptr;
 
@@ -334,6 +358,7 @@ void LuaObject::set_item(std::string_view key, const LuaValue& value) {
 }
 
 void LuaObject::set_item(long long idx, const LuaValue& value) {
+	++layout_version;
 	// Simplified set_item
 	if (idx >= 1) {
 		if (idx <= (long long)array_part.size()) {

@@ -17,6 +17,9 @@ local do_compile = true
 local input_lua_file = nil
 local path_to_out_file = nil
 local no_format = false
+local optimization_level = "3"
+local enable_lto = false
+local native_arch = false
 
 -- Argument Parsing
 local function print_usage()
@@ -30,6 +33,9 @@ Options:
   -t, --translate-only   Only generate C++ files, do not compile.
   -r, --raw              Do not format C++ files.
   -k, --keep             Preserve generated source/object files after compilation.
+  -O, --opt-level <0|2|3> C++ optimization level (default: 3).
+      --lto              Enable link-time optimization.
+      --native           Enable architecture-specific tuning (-march=native).
   -h, --help             Show this help message.
 ]], cmd))
 	os.exit(0)
@@ -51,6 +57,16 @@ while i <= #arg do
 		i = i + 1
 	elseif a == "-r" or a == "--raw" then
 		no_format = true
+	elseif a == "-O" or a == "--opt-level" then
+		optimization_level = arg[i+1]
+		i = i + 1
+		if optimization_level ~= "0" and optimization_level ~= "2" and optimization_level ~= "3" then
+			error("Optimization level must be 0, 2, or 3.")
+		end
+	elseif a == "--lto" then
+		enable_lto = true
+	elseif a == "--native" then
+		native_arch = true
 	elseif a == "-h" or a == "--help" then
 		print_usage()
 	elseif not input_lua_file then
@@ -193,7 +209,9 @@ local function generate_cmake(output_path, generated_basenames)
 	local gen_srcs = {}
 	for _, basename in ipairs(generated_basenames) do table.insert(gen_srcs, '"' .. basename .. ".cpp" .. '"') end
 
-	local compile_opts = "-O3 -march=native"
+	local compile_opts = "-O" .. optimization_level
+	if native_arch then compile_opts = compile_opts .. " -march=native" end
+	if enable_lto then compile_opts = compile_opts .. " -flto" end
 
 	local cmake_content = {
 		"cmake_minimum_required(VERSION 3.10)",
@@ -204,6 +222,7 @@ local function generate_cmake(output_path, generated_basenames)
 		"set(LIB_SOURCES " .. table.concat(lib_srcs, "\n    ") .. ")",
 		"set(GEN_SOURCES " .. table.concat(gen_srcs, "\n    ") .. ")",
 		"add_executable(" .. target_name .. " ${LIB_SOURCES} ${GEN_SOURCES})",
+		enable_lto and ("set_property(TARGET " .. target_name .. " PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)") or "",
 		"target_link_libraries(" .. target_name .. " stdc++fs)",
 		"set_target_properties(" .. target_name .. " PROPERTIES RUNTIME_OUTPUT_DIRECTORY \"" .. target_dir .. "\")"
 	}

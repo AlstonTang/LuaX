@@ -37,6 +37,12 @@ local function escape_cpp_string(s)
 	return s:gsub('\\', '\\\\'):gsub('"', '\\"'):gsub('\n', '\\n'):gsub('\t', '\\t'):gsub('\r', '\\r')
 end
 
+local function cpp_integer_literal(value)
+	local s = tostring(value)
+	if s == "-9223372036854775808" then return "LLONG_MIN" end
+	return s .. "LL"
+end
+
 --------------------------------------------------------------------------------
 -- Global Constants
 --------------------------------------------------------------------------------
@@ -76,6 +82,7 @@ function TranslatorContext:new(translator, for_header, current_module_object_nam
 	ctx.string_counts = {}        -- Content -> Number of occurrences
 	ctx.strings_to_cache = {}     -- Set of strings that passed the threshold
 	ctx.global_identifier_caches = {}
+	ctx.member_access_caches = {}
 	ctx.current_return_stmt = is_main_script and "goto luax_main_exit;" or "return out_result;"
 	ctx.uses_ret_buf = false
 	ctx.stmt_stack = {{}} 
@@ -261,6 +268,12 @@ function TranslatorContext:get_global_cache(name)
 	else
 		return "_G->get_item(" .. self:get_string_expr(name) .. ")"
 	end
+end
+
+function TranslatorContext:get_member_access_cache(name)
+	local cache = "_member_cache_" .. self:get_unique_id()
+	self.member_access_caches[cache] = name
+	return cache
 end
 
 function TranslatorContext:add_statement(stmt)
@@ -452,7 +465,7 @@ register_handler("number", function(ctx, node, depth)
 end)
 
 register_handler("integer", function(ctx, node, depth)
-	return tostring(node[2]) .. "LL", "long long"
+	return cpp_integer_literal(node[2]), "long long"
 end)
 
 register_handler("boolean", function(ctx, node, depth)
@@ -558,26 +571,27 @@ register_handler("binary_expression", function(ctx, node, depth)
 		local l = tonumber(node[5][1][2])
 		local r = tonumber(node[5][2][2])
 		if l and r then
-			if operator == "+" then return tostring(l + r)
-			elseif operator == "-" then return tostring(l - r)
-			elseif operator == "*" then return tostring(l * r)
-			elseif operator == "/" and r ~= 0 then return tostring(l / r)
+			local both_integer = not tostring(node[5][1][2]):find("%.") and not tostring(node[5][2][2]):find("%.")
+			if operator == "+" then return both_integer and cpp_integer_literal(l + r) or tostring(l + r), both_integer and "long long" or "double"
+			elseif operator == "-" then return both_integer and cpp_integer_literal(l - r) or tostring(l - r), both_integer and "long long" or "double"
+			elseif operator == "*" then return both_integer and cpp_integer_literal(l * r) or tostring(l * r), both_integer and "long long" or "double"
+			elseif operator == "/" and r ~= 0 then return tostring(l / r), "double"
 			end
 		end
 	elseif node[5][1][1] == "integer" and node[5][2][1] == "integer" then
 		local l = tonumber(node[5][1][2])
 		local r = tonumber(node[5][2][2])
 		if l and r then
-			if operator == "+" then return tostring(l + r) .. "LL"
-			elseif operator == "-" then return tostring(l - r) .. "LL"
-			elseif operator == "*" then return tostring(l * r) .. "LL"
-			elseif operator == "//" and r ~= 0 then return tostring(math.floor(l / r)) .. "LL"
-			elseif operator == "%" and r ~= 0 then return tostring(l % r) .. "LL"
-			elseif operator == "&" then return tostring(l & r) .. "LL"
-			elseif operator == "|" then return tostring(l | r) .. "LL"
-			elseif operator == "~" then return tostring(l ~ r) .. "LL"
-			elseif operator == "<<" then return tostring(l << r) .. "LL"
-			elseif operator == ">>" then return tostring(l >> r) .. "LL"
+			if operator == "+" then return cpp_integer_literal(l + r), "long long"
+			elseif operator == "-" then return cpp_integer_literal(l - r), "long long"
+			elseif operator == "*" then return cpp_integer_literal(l * r), "long long"
+			elseif operator == "//" and r ~= 0 then return cpp_integer_literal(math.floor(l / r)), "long long"
+			elseif operator == "%" and r ~= 0 then return cpp_integer_literal(l % r), "long long"
+			elseif operator == "&" then return cpp_integer_literal(l & r), "long long"
+			elseif operator == "|" then return cpp_integer_literal(l | r), "long long"
+			elseif operator == "~" then return cpp_integer_literal(l ~ r), "long long"
+			elseif operator == "<<" then return cpp_integer_literal(l << r), "long long"
+			elseif operator == ">>" then return cpp_integer_literal(l >> r), "long long"
 			end
 		end
 	elseif operator == ".." and node[5][1][1] == "string" and node[5][2][1] == "string" then
@@ -651,10 +665,13 @@ register_handler("binary_expression", function(ctx, node, depth)
 	end
 
 	if operator == "+" then
+		if math_type == "long long" then return "lua_int_add(" .. left .. ", " .. right .. ")", math_type end
 		return "(" .. left .. " + " .. right .. ")", math_type
 	elseif operator == "-" then
+		if math_type == "long long" then return "lua_int_sub(" .. left .. ", " .. right .. ")", math_type end
 		return "(" .. left .. " - " .. right .. ")", math_type
 	elseif operator == "*" then
+		if math_type == "long long" then return "lua_int_mul(" .. left .. ", " .. right .. ")", math_type end
 		return "(" .. left .. " * " .. right .. ")", math_type
 	elseif operator == "/" then
 		return "(" .. left .. " / " .. right .. ")", "double"
@@ -671,9 +688,9 @@ register_handler("binary_expression", function(ctx, node, depth)
 	elseif operator == "~" then
 		return "(" .. left .. " ^ " .. right .. ")", "long long"
 	elseif operator == "<<" then
-		return "(" .. left .. " << " .. right .. ")", "long long"
+		return "lua_int_shl(" .. left .. ", " .. right .. ")", "long long"
 	elseif operator == ">>" then
-		return "(" .. left .. " >> " .. right .. ")", "long long"
+		return "lua_int_shr(" .. left .. ", " .. right .. ")", "long long"
 	elseif operator == "==" then
 		if cmp_type == "native" then return "(" .. left .. " == " .. right .. ")", "bool" end
 		return "lua_equals(" .. left .. ", " .. right .. ")", "bool"
@@ -702,7 +719,8 @@ register_handler("unary_expression", function(ctx, node, depth)
 	local translated_operand, op_type = translate_typed_node(ctx, node[5][1], depth + 1)
 	
 	if operator == "-" then
-		if op_type == "long long" or op_type == "double" then return "(-" .. translated_operand .. ")", op_type end
+		if op_type == "long long" then return "lua_int_neg(" .. translated_operand .. ")", op_type end
+		if op_type == "double" then return "(-" .. translated_operand .. ")", op_type end
 		return "(-" .. translated_operand .. ")", "LuaValue"
 	elseif operator == "not" then
 		if op_type == "bool" then return "(!" .. translated_operand .. ")", "bool" end
@@ -730,9 +748,37 @@ register_handler("member_expression", function(ctx, node, depth)
 		end
 	end
 	
-	local base_code = translate_node(ctx, base_node, depth + 1)
+	local base_code, base_type = translate_typed_node(ctx, base_node, depth + 1)
 	local member_name = member_node[3]
 	local member_expr = ctx:get_string_expr(member_name)
+	if base_type == "LuaObject*" then
+		local slots = base_node[1] == "identifier" and ctx.table_field_slots and ctx.table_field_slots[base_node[3]]
+		local slot = slots and slots[member_name]
+		local is_stable = base_node[1] == "identifier" and ctx.stable_tables and ctx.stable_tables[base_node[3]]
+		local access
+		if is_stable and slot ~= nil then
+			access = base_code .. "->small_props[" .. slot .. "].second"
+		else
+			local cache = ctx:get_member_access_cache(member_name)
+			access = cache .. ".get(" .. base_code .. ")"
+		end
+		if base_node[1] == "identifier" and ctx.table_field_types then
+			local fields = ctx.table_field_types[base_node[3]]
+			local types = fields and fields[member_name]
+			if types then
+				local count, only = 0, nil
+				for tp, _ in pairs(types) do count = count + 1; only = tp end
+				if count == 1 and only == "long long" then
+					return is_stable and (access .. ".get<long long>()") or ("get_long_long(" .. access .. ")"), only
+				end
+				if count == 1 and only == "double" then
+					return is_stable and (access .. ".get<double>()") or ("get_double(" .. access .. ")"), only
+				end
+				if count == 1 and only == "bool" then return "is_lua_truthy(" .. access .. ")", only end
+			end
+		end
+		return access, "LuaValue"
+	end
 	
 	return "lua_get_member(" .. base_code .. ", " .. member_expr .. ")"
 end)
@@ -1042,14 +1088,14 @@ register_handler("call_expression", function(ctx, node, depth, opts)
 		if base[3] == "string" or base[3] == "table" or base[3] == "math" or base[3] == "os" then
 			local handler = BuiltinCallHandlers[base[3] .. "." .. member[3]]
 			if handler then
-				local result = handler(ctx, node, depth, opts)
-				if result then return result end
+				local result, result_type = handler(ctx, node, depth, opts)
+				if result then return result, result_type end
 			end
 			if base[3] == "string" then
 				local s_handler = StringMethodHandlers[member[3]]
 				if s_handler then
-					local s_result = s_handler(ctx, node, node[5][2], depth, opts)
-					if s_result then return s_result end
+					local s_result, s_type = s_handler(ctx, node, node[5][2], depth, opts)
+					if s_result then return s_result, s_type end
 				end
 			end
 		end
@@ -1058,8 +1104,8 @@ register_handler("call_expression", function(ctx, node, depth, opts)
 	if func_node[1] == "identifier" then
 		local handler = BuiltinCallHandlers[func_node[3]]
 		if handler then
-			local result = handler(ctx, node, depth, opts)
-			if result then return result end
+			local result, result_type = handler(ctx, node, depth, opts)
+			if result then return result, result_type end
 		end
 	end
 	
@@ -1123,15 +1169,16 @@ register_handler("call_expression", function(ctx, node, depth, opts)
 		if not opts.multiret and not is_vector and num_args <= 3 and direct_callable_info.has_specialized then
 			-- Use the specialized lambda for single-return, small arity calls
 			local call_expr = direct_callable_info.specialized_name .. "(" .. args_code .. ")"
+			local result_type = direct_callable_info.native_signature and direct_callable_info.native_signature.return_type or "LuaValue"
 			if opts.no_temp then
-				return call_expr, "LuaValue"
+				return call_expr, result_type
 			elseif opts.discard then
 				ctx:add_statement(call_expr .. ";\n")
 				return ""
 			else
 				local temp_var = "call_res_" .. ctx:get_unique_id()
-				ctx:add_statement("LuaValue " .. temp_var .. " = " .. call_expr .. ";\n")
-				return temp_var
+				ctx:add_statement(result_type .. " " .. temp_var .. " = " .. call_expr .. ";\n")
+				return temp_var, result_type
 			end
 		else
 			-- Use the variadic lambda directly
@@ -1434,7 +1481,13 @@ register_handler("local_declaration", function(ctx, node, depth)
 			local pattern = "^auto " .. val .. " = (.-);\n$"
 			local init_expr = stmts:match(pattern)
 			
-			if init_expr and not stmts:find(";\n.", 1, true) then 
+			if init_expr and not stmts:find(";\n.", 1, true) and ctx.direct_tables and ctx.direct_tables[var_node[3]] then
+				local owner_name = var_name .. "_owner_" .. ctx:get_unique_id()
+				cpp_code = cpp_code .. "LuaValue " .. owner_name .. " = " .. init_expr .. ";\n"
+				cpp_code = cpp_code .. "LuaObject* " .. var_name .. " = get_object(" .. owner_name .. ");\n"
+				ctx:declare_variable(var_node[3], "LuaObject*")
+				return cpp_code
+			elseif init_expr and not stmts:find(";\n.", 1, true) then
 				cpp_code = cpp_code .. "LuaValue " .. var_name .. " = " .. init_expr .. ";\n"
 				ctx:declare_variable(var_node[3], "LuaValue")
 				return cpp_code
@@ -1606,7 +1659,7 @@ end)
 -- Function Declaration Handlers
 --------------------------------------------------------------------------------
 
-local function translate_function_body(ctx, node, depth)
+local function translate_function_body(ctx, node, depth, native_signature)
 	ctx:capture_start()
 
 	local params_node = node[5][1]
@@ -1655,6 +1708,7 @@ local function translate_function_body(ctx, node, depth)
 
 	local saved_return_stmt = ctx.current_return_stmt
 	local saved_specialized_mode = ctx.specialized_return_mode
+	local saved_specialized_return_type = ctx.specialized_return_type
 	
 	local saved_uses_ret_buf = ctx.uses_ret_buf
 	ctx.uses_ret_buf = false
@@ -1691,13 +1745,20 @@ local function translate_function_body(ctx, node, depth)
 		local spec_params_extraction = ""
 		for i = 1, arity do
 			local p_name = param_names[i]
-			local cpp_p_name = ctx:declare_variable(p_name)
-			spec_params_list = spec_params_list .. (i > 1 and ", " or "") .. "const LuaValue& __a" .. i
-			spec_params_extraction = spec_params_extraction .. "    LuaValue " .. cpp_p_name .. " = __a" .. i .. ";\n"
+			local native_type = native_signature and native_signature.params[i]
+			if native_type then
+				local cpp_p_name = ctx:declare_variable(p_name, native_type)
+				spec_params_list = spec_params_list .. (i > 1 and ", " or "") .. native_type .. " " .. cpp_p_name
+			else
+				local cpp_p_name = ctx:declare_variable(p_name)
+				spec_params_list = spec_params_list .. (i > 1 and ", " or "") .. "const LuaValue& __a" .. i
+				spec_params_extraction = spec_params_extraction .. "    LuaValue " .. cpp_p_name .. " = __a" .. i .. ";\n"
+			end
 		end
 		
 		ctx.uses_ret_buf = false
 		ctx.specialized_return_mode = true
+		ctx.specialized_return_type = native_signature and native_signature.return_type or "LuaValue"
 		ctx.current_return_stmt = "return LuaValue();"
 		
 		local spec_body_code = translate_node(ctx, body_node, depth + 1, { no_braces = true })
@@ -1711,7 +1772,8 @@ local function translate_function_body(ctx, node, depth)
 			terminal_return = "\n    return LuaValue(std::monostate{});\n"
 		end
 		
-		spec_lambda = "[=](" .. spec_params_list .. ") mutable -> LuaValue {\n" .. 
+		local spec_return_type = native_signature and native_signature.return_type or "LuaValue"
+		spec_lambda = "[=](" .. spec_params_list .. ") mutable -> " .. spec_return_type .. " {\n" ..
 					spec_buffer_decl .. spec_params_extraction .. 
 					spec_combined .. 
 					terminal_return .. "}"
@@ -1719,6 +1781,7 @@ local function translate_function_body(ctx, node, depth)
 
 	ctx.uses_ret_buf = saved_uses_ret_buf
 	ctx.specialized_return_mode = saved_specialized_mode
+	ctx.specialized_return_type = saved_specialized_return_type
 	ctx.current_return_stmt = saved_return_stmt
 	ctx:restore_scope(saved_scope)
 	ctx.current_function_fixed_params_count = prev_param_count
@@ -1748,13 +1811,14 @@ register_handler("function_declaration", function(ctx, node, depth)
 		ctx:declare_variable(sanitized_var_name, { is_ptr = true, ptr_name = ptr_name })
 	end
 	
-	local var_lambda, spec_lambda, arity = translate_function_body(ctx, node, depth)
+	local native_signature = is_non_escaping and ctx.function_signatures and ctx.function_signatures[func_name] or nil
+	local var_lambda, spec_lambda, arity = translate_function_body(ctx, node, depth, native_signature)
 	
 	-- Non-escaping local functions: emit direct auto lambdas
 	if is_non_escaping then
 		local var_name = sanitize_cpp_identifier(func_name)
 		local spec_name = var_name .. "_spec_" .. ctx:get_unique_id()
-		local decl_info = { is_direct_callable = true, has_specialized = (spec_lambda ~= nil), specialized_name = spec_name }
+		local decl_info = { is_direct_callable = true, has_specialized = (spec_lambda ~= nil), specialized_name = spec_name, native_signature = native_signature }
 		ctx:declare_variable(func_name, decl_info)
 		
 		local prev_stmts = ctx:flush_statements()
@@ -1919,7 +1983,11 @@ register_handler("return_statement", function(ctx, node, depth)
 	if expr_list_node and #(expr_list_node[5] or empty_table) > 0 then
 		if ctx.specialized_return_mode then
 			local expr_node = expr_list_node[5][1]
-			local val = translate_node(ctx, expr_node, depth + 1)
+			local val, tp = translate_typed_node(ctx, expr_node, depth + 1)
+			local return_type = ctx.specialized_return_type or "LuaValue"
+			if return_type == "long long" then val = ctx:to_long_long(val, tp)
+			elseif return_type == "double" then val = ctx:to_double(val, tp)
+			elseif return_type == "bool" then val = ctx:to_bool(val, tp) end
 			local stmts = ctx:flush_statements()
 			return cpp_code .. stmts .. "return " .. val .. ";\n"
 		else
@@ -2169,6 +2237,13 @@ local function emit_cache_declarations(ctx)
 		local_code = local_code .. "static const LuaValue " .. var .. " = _G->get_item(\"" .. name .. "\");\n"
 	end
 
+	local sorted_member_caches = {}
+	for cache, _ in pairs(ctx.member_access_caches) do table.insert(sorted_member_caches, cache) end
+	table.sort(sorted_member_caches)
+	for _, cache in ipairs(sorted_member_caches) do
+		global_code = global_code .. "static thread_local LuaMemberCache " .. cache .. "(\"" .. escape_cpp_string(ctx.member_access_caches[cache]) .. "\");\n"
+	end
+
 	return global_code, local_code
 end
 
@@ -2204,11 +2279,18 @@ local function analyze_overrides(ast, ctx)
 	local overrides = { math = false, string = false, os = false }
 	local reassigned_vars = {}
 	local var_types = {}
+	local table_field_types = {}
+	local table_field_slots = {}
+	local stable_tables = {}
+	local call_result_assignments = {}
+	local unknown_value_assignments = {}
 	ctx.string_counts = {}
 
 	-- Escape analysis state
 	local local_functions = {}      -- name -> function_declaration node
 	local escaping_functions = {}   -- name -> true
+	local call_types = {}
+	local recorded_calls = {}
 
 	local function infer_node_type(node, current_var_types)
 		if not node then return "LuaValue" end
@@ -2220,6 +2302,17 @@ local function analyze_overrides(ast, ctx)
 		elseif tag == "string" then return "std::string_view"
 		elseif tag == "table_constructor" then return "LuaObject"
 		elseif tag == "function_declaration" then return "LuaObject"
+		elseif tag == "member_expression" then
+			local base = node[5] and node[5][1]
+			local member = node[5] and node[5][2]
+			local fields = base and base[1] == "identifier" and table_field_types[base[3]]
+			local types = fields and member and fields[member[3]]
+			if types then
+				local count, only = 0, nil
+				for tp, _ in pairs(types) do count = count + 1; only = tp end
+				if count == 1 then return only end
+			end
+			return "LuaValue"
 		
 		elseif tag == "identifier" then
 			local name = node[3]
@@ -2303,6 +2396,17 @@ local function analyze_overrides(ast, ctx)
 		end
 	end
 
+	local function record_call(node, current_var_types)
+		if not node or recorded_calls[node] or node[1] ~= "call_expression" or not node[5] then return end
+		local callee = node[5][1]
+		if callee[1] ~= "identifier" or not local_functions[callee[3]] then return end
+		recorded_calls[node] = true
+		local observed = {}
+		for i = 2, #node[5] do observed[i - 1] = infer_node_type(node[5][i], current_var_types) end
+		call_types[callee[3]] = call_types[callee[3]] or {}
+		table.insert(call_types[callee[3]], observed)
+	end
+
 	local function scan(node, current_var_types)
 		if not node or type(node) ~= "table" then return end
 		
@@ -2327,21 +2431,59 @@ local function analyze_overrides(ast, ctx)
 		elseif tag == "local_declaration" then
 			local var_list = node[5][1][5]
 			local expr_list = node[5][2] and node[5][2][5] or {}
+			for _, expr in ipairs(expr_list) do record_call(expr, current_var_types) end
 			for i, var_node in ipairs(var_list) do
 				local name = var_node[3]
+				local init = expr_list[i]
 				local tp = "LuaValue"
 				if i <= #expr_list then
 					tp = infer_node_type(expr_list[i], current_var_types)
 				end
 				if not var_types[name] then var_types[name] = {} end
 				var_types[name][tp] = true
+				if tp == "LuaValue" and init and init[1] == "call_expression" and init[5][1][1] == "identifier" then
+					call_result_assignments[name] = call_result_assignments[name] or {}
+					call_result_assignments[name][init[5][1][3]] = true
+				elseif tp == "LuaValue" then unknown_value_assignments[name] = true end
 				current_var_types[name] = var_types[name]
+				if init and init[1] == "table_constructor" then
+					table_field_types[name] = table_field_types[name] or {}
+					stable_tables[name] = true
+					local property_slot = 0
+					local fields = init:get_all_children_of_type("table_field")
+					for _, field in ipairs(fields) do
+						local key, value = field[5][1], field[5][2]
+						if value and key[1] == "identifier" then
+							local field_type = infer_node_type(value, current_var_types)
+							table_field_types[name][key[3]] = table_field_types[name][key[3]] or {}
+							table_field_types[name][key[3]][field_type] = true
+							if #fields <= 8 then
+								table_field_slots[name] = table_field_slots[name] or {}
+								table_field_slots[name][key[3]] = property_slot
+							end
+							property_slot = property_slot + 1
+						end
+					end
+				end
 			end
 		
 		elseif tag == "assignment" then
 			local var_list = node[5][1][5]
 			local expr_list = node[5][2][5]
+			for _, expr in ipairs(expr_list) do record_call(expr, current_var_types) end
 			for i, var_node in ipairs(var_list) do
+				if var_node[1] == "member_expression" then
+					local base = var_node[5] and var_node[5][1]
+					local member = var_node[5] and var_node[5][2]
+					if base and base[1] == "identifier" and overrides[base[3]] ~= nil then
+						overrides[base[3]] = true
+					end
+					if base and member and base[1] == "identifier" and table_field_types[base[3]] then
+						local field_type = i <= #expr_list and infer_node_type(expr_list[i], current_var_types) or "LuaValue"
+						table_field_types[base[3]][member[3]] = table_field_types[base[3]][member[3]] or {}
+						table_field_types[base[3]][member[3]][field_type] = true
+					end
+				end
 				if var_node[1] == "identifier" then
 					local name = var_node[3]
 					reassigned_vars[name] = true
@@ -2351,6 +2493,11 @@ local function analyze_overrides(ast, ctx)
 					end
 					if not var_types[name] then var_types[name] = {} end
 					var_types[name][tp] = true
+					local assigned = i <= #expr_list and expr_list[i] or nil
+					if tp == "LuaValue" and assigned and assigned[1] == "call_expression" and assigned[5][1][1] == "identifier" then
+						call_result_assignments[name] = call_result_assignments[name] or {}
+						call_result_assignments[name][assigned[5][1][3]] = true
+					elseif tp == "LuaValue" then unknown_value_assignments[name] = true end
 					current_var_types[name] = var_types[name]
 				end
 				-- Escape: value assigned to table member/index
@@ -2359,6 +2506,7 @@ local function analyze_overrides(ast, ctx)
 				end
 			end
 		end
+		if tag == "call_expression" then record_call(node, current_var_types) end
 
 		-- Escape: function_declaration tracks local functions
 		if tag == "function_declaration" then
@@ -2405,6 +2553,77 @@ local function analyze_overrides(ast, ctx)
 	
 	scan(ast, {})
 
+	local function mark_table_escapes(node, function_depth)
+		if not node or type(node) ~= "table" then return end
+		local tag = node[1]
+		local next_depth = function_depth
+		if tag == "function_declaration" or tag == "function_expression" or tag == "method_declaration" then next_depth = next_depth + 1 end
+
+		if next_depth > 0 and tag == "identifier" and stable_tables[node[3]] ~= nil then stable_tables[node[3]] = false end
+		if tag == "call_expression" then
+			for i = 2, #(node[5] or empty_table) do
+				local arg = node[5][i]
+				if arg[1] == "identifier" and stable_tables[arg[3]] ~= nil then stable_tables[arg[3]] = false end
+			end
+		elseif tag == "method_call_expression" then
+			local base = node[5] and node[5][1]
+			if base and base[1] == "identifier" and stable_tables[base[3]] ~= nil then stable_tables[base[3]] = false end
+		elseif tag == "return_statement" or tag == "table_field" then
+			local function mark_identifiers(n)
+				if not n or type(n) ~= "table" then return end
+				if n[1] == "identifier" and stable_tables[n[3]] ~= nil then stable_tables[n[3]] = false end
+				for _, c in ipairs(n[5] or empty_table) do mark_identifiers(c) end
+			end
+			mark_identifiers(node)
+		elseif tag == "assignment" then
+			for _, side in ipairs(node[5] or empty_table) do
+				for _, item in ipairs(side[5] or empty_table) do
+					local base = item[1] == "identifier" and item or (item[5] and item[5][1])
+					if base and base[1] == "identifier" and stable_tables[base[3]] ~= nil then stable_tables[base[3]] = false end
+				end
+			end
+		end
+		for _, child in ipairs(node[5] or empty_table) do mark_table_escapes(child, next_depth) end
+	end
+	mark_table_escapes(ast, 0)
+
+	local direct_tables = {}
+	for name, _ in pairs(table_field_types) do direct_tables[name] = true end
+	local function mark_direct_table_escapes(node, function_depth)
+		if not node or type(node) ~= "table" then return end
+		local tag = node[1]
+		local next_depth = function_depth
+		if tag == "function_declaration" or tag == "function_expression" or tag == "method_declaration" then next_depth = next_depth + 1 end
+		local function mark_identifier(n)
+			if n and n[1] == "identifier" and direct_tables[n[3]] ~= nil then direct_tables[n[3]] = false end
+		end
+		if next_depth > 0 and tag == "identifier" then mark_identifier(node) end
+		if tag == "call_expression" then
+			local callee = node[5] and node[5][1]
+			local safe_table_call = callee and callee[1] == "identifier" and
+				(callee[3] == "setmetatable" or callee[3] == "rawget" or callee[3] == "rawset")
+			if not safe_table_call then
+				for i = 2, #(node[5] or empty_table) do mark_identifier(node[5][i]) end
+			end
+		elseif tag == "method_call_expression" then
+			mark_identifier(node[5] and node[5][1])
+		elseif tag == "return_statement" or tag == "table_field" then
+			local function walk(n)
+				if not n or type(n) ~= "table" then return end
+				mark_identifier(n)
+				for _, child in ipairs(n[5] or empty_table) do walk(child) end
+			end
+			walk(node)
+		elseif tag == "assignment" then
+			local vars = node[5] and node[5][1] and node[5][1][5] or {}
+			local exprs = node[5] and node[5][2] and node[5][2][5] or {}
+			for _, var in ipairs(vars) do if var[1] == "identifier" then mark_identifier(var) end end
+			for _, expr in ipairs(exprs) do mark_identifier(expr) end
+		end
+		for _, child in ipairs(node[5] or empty_table) do mark_direct_table_escapes(child, next_depth) end
+	end
+	mark_direct_table_escapes(ast, 0)
+
 	-- Build non_escaping_functions: local functions that don't escape and aren't self-recursive
 	local non_escaping_functions = {}
 	for name, func_node in pairs(local_functions) do
@@ -2417,10 +2636,67 @@ local function analyze_overrides(ast, ctx)
 		end
 	end
 
+	-- Infer native signatures only for direct local functions whose fixed-arity
+	-- call sites agree. A final single-value return keeps the specialization
+	-- conservative; every other shape retains the generic LuaValue ABI.
+	local native_types = { ["long long"] = true, ["double"] = true, ["bool"] = true }
+	local function_signatures = {}
+	for name, func_node in pairs(local_functions) do
+		local calls = call_types[name]
+		local params_node = func_node[5] and func_node[5][1]
+		local body_node = func_node[5] and func_node[5][2]
+		local params = params_node and params_node[5] or {}
+		local body = body_node and body_node[5] or {}
+		local final_stmt = body[#body]
+		if non_escaping_functions[name] and calls and #calls > 0 and final_stmt and final_stmt[1] == "return_statement" then
+			local signature = { params = {} }
+			local valid = true
+			for i = 1, #params do
+				if params[i][1] ~= "identifier" then valid = false break end
+				local agreed = calls[1][i]
+				if not native_types[agreed] then valid = false break end
+				for j = 2, #calls do if calls[j][i] ~= agreed then valid = false break end end
+				if not valid then break end
+				signature.params[i] = agreed
+			end
+			for _, call in ipairs(calls) do if #call ~= #params then valid = false break end end
+
+			local expr_list = final_stmt[5] and final_stmt[5][1]
+			if not expr_list or #(expr_list[5] or empty_table) ~= 1 then valid = false end
+			if valid then
+				local env = {}
+				for k, v in pairs(var_types) do env[k] = v end
+				for i, param in ipairs(params) do env[param[3]] = { [signature.params[i]] = true } end
+				signature.return_type = infer_node_type(expr_list[5][1], env)
+				if native_types[signature.return_type] then function_signatures[name] = signature end
+			end
+		end
+	end
+
+	for var_name, callees in pairs(call_result_assignments) do
+		if not unknown_value_assignments[var_name] then
+			local agreed = nil
+			for callee, _ in pairs(callees) do
+				local signature = function_signatures[callee]
+				if not signature or (agreed and agreed ~= signature.return_type) then agreed = false break end
+				agreed = signature.return_type
+			end
+			if agreed and var_types[var_name] then
+				var_types[var_name]["LuaValue"] = nil
+				var_types[var_name][agreed] = true
+			end
+		end
+	end
+
 	ctx.overrides = overrides
 	ctx.reassigned_vars = reassigned_vars
 	ctx.var_types = var_types
 	ctx.non_escaping_functions = non_escaping_functions
+	ctx.function_signatures = function_signatures
+	ctx.table_field_types = table_field_types
+	ctx.table_field_slots = table_field_slots
+	ctx.stable_tables = stable_tables
+	ctx.direct_tables = direct_tables
 end
 
 --------------------------------------------------------------------------------
@@ -2442,12 +2718,12 @@ for name, cpp_func in pairs(MathHandlers) do
 		
 		local call_args = get_call_args(node)
 		if #call_args == 1 then
-			local arg_code = translate_node(ctx, call_args[1], depth + 1)
+			local arg_code, arg_type = translate_typed_node(ctx, call_args[1], depth + 1)
 			local expr
 			if type(cpp_func) == "function" then
-				expr = cpp_func(ctx:to_double(arg_code))
+				expr = cpp_func(ctx:to_double(arg_code, arg_type))
 			else
-				expr = cpp_func .. "(" .. ctx:to_double(arg_code) .. ")"
+				expr = cpp_func .. "(" .. ctx:to_double(arg_code, arg_type) .. ")"
 			end
 			
 			if opts.discard then return expr end
@@ -2455,7 +2731,7 @@ for name, cpp_func in pairs(MathHandlers) do
 				ctx:add_statement(ctx:use_ret_buf() .. ".assign(1, " .. expr .. ");\n")
 				return ctx:use_ret_buf()
 			else
-				return expr
+				return expr, "double"
 			end
 		end
 		return nil
@@ -2473,7 +2749,7 @@ BuiltinCallHandlers["math.random"] = function(ctx, node, depth, opts)
 			ctx:add_statement(ctx:use_ret_buf() .. ".assign(1, " .. expr .. ");\n")
 			return ctx:use_ret_buf()
 		else
-			return expr
+			return expr, "double"
 		end
 	end
 	return nil
@@ -2483,10 +2759,10 @@ BuiltinCallHandlers["math.max"] = function(ctx, node, depth, opts)
 	if ctx.overrides and ctx.overrides.math then return nil end
 	local call_args = get_call_args(node)
 	if #call_args == 2 then
-		local a = translate_node(ctx, call_args[1], depth + 1)
-		local b = translate_node(ctx, call_args[2], depth + 1)
-		local da = ctx:to_double(a)
-		local db = ctx:to_double(b)
+		local a, at = translate_typed_node(ctx, call_args[1], depth + 1)
+		local b, bt = translate_typed_node(ctx, call_args[2], depth + 1)
+		local da = ctx:to_double(a, at)
+		local db = ctx:to_double(b, bt)
 		local expr = "(" .. da .. " > " .. db .. " ? " .. da .. " : " .. db .. ")"
 		
 		if opts.discard then return expr end
@@ -2494,7 +2770,7 @@ BuiltinCallHandlers["math.max"] = function(ctx, node, depth, opts)
 			ctx:add_statement(ctx:use_ret_buf() .. ".assign(1, " .. expr .. ");\n")
 			return ctx:use_ret_buf()
 		else
-			return expr
+			return expr, "double"
 		end
 	end
 	return nil
@@ -2504,10 +2780,10 @@ BuiltinCallHandlers["math.min"] = function(ctx, node, depth, opts)
 	if ctx.overrides and ctx.overrides.math then return nil end
 	local call_args = get_call_args(node)
 	if #call_args == 2 then
-		local a = translate_node(ctx, call_args[1], depth + 1)
-		local b = translate_node(ctx, call_args[2], depth + 1)
-		local da = ctx:to_double(a)
-		local db = ctx:to_double(b)
+		local a, at = translate_typed_node(ctx, call_args[1], depth + 1)
+		local b, bt = translate_typed_node(ctx, call_args[2], depth + 1)
+		local da = ctx:to_double(a, at)
+		local db = ctx:to_double(b, bt)
 		local expr = "(" .. da .. " < " .. db .. " ? " .. da .. " : " .. db .. ")"
 		
 		if opts.discard then return expr end
@@ -2515,7 +2791,7 @@ BuiltinCallHandlers["math.min"] = function(ctx, node, depth, opts)
 			ctx:add_statement(ctx:use_ret_buf() .. ".assign(1, " .. expr .. ");\n")
 			return ctx:use_ret_buf()
 		else
-			return expr
+			return expr, "double"
 		end
 	end
 	return nil
@@ -2617,10 +2893,6 @@ end
 --------------------------------------------------------------------------------
 -- Helpers
 --------------------------------------------------------------------------------
-
-function TranslatorContext:to_double(expr)
-	return "to_double(" .. expr .. ")"
-end
 
 function CppTranslator:translate_recursive(ast_root, file_name, for_header, current_module_object_name, is_main_script)
 	self.unique_id_counter = 0

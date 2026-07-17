@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <iostream>
 #include <atomic>
+#include <climits>
 
 // Forward declaration
 class LuaObject;
@@ -105,6 +106,7 @@ inline LuaCallable* make_specialized_callable(FVar&& v, FSpec&& s) {
 // LuaObject Definition
 class LuaObject : public LuaRefCounted {
 public:
+	LuaObject();
     void* operator new(std::size_t size) {
         return LuaObjectPool::allocate(size);
     }
@@ -130,6 +132,8 @@ public:
 	
 	std::vector<LuaValue, PoolAllocator<LuaValue>> array_part;
 	LuaObject* metatable = nullptr;
+	// Changes whenever a cached property address or metatable result may change.
+	uint64_t layout_version;
 	
 	static const size_t SMALL_TABLE_THRESHOLD = 8; // Shrink threshold to keep small_props small
 
@@ -196,6 +200,7 @@ public:
 	LuaValue cached_index;
 	LuaValue cached_newindex;
 	bool metamethods_initialized{false}; 
+	uint64_t cached_metamethod_version{0};
 	
 	// Inside class LuaObject:
 	inline MetamethodRef get_cached_metamethods() {
@@ -206,13 +211,16 @@ public:
 	}
 
 	void ensure_metamethods() {
-		if (metamethods_initialized) return;
+		if (metamethods_initialized &&
+			(!metatable || cached_metamethod_version == metatable->layout_version)) return;
 		if (metatable) {
 			cached_index = metatable->get_prop("__index");
 			cached_newindex = metatable->get_prop("__newindex");
+			cached_metamethod_version = metatable->layout_version;
 		} else {
 			cached_index = LuaValue();
 			cached_newindex = LuaValue();
+			cached_metamethod_version = 0;
 		}
 		metamethods_initialized = true;
 	}
@@ -243,6 +251,30 @@ private:
 	LuaValue get_item_internal(const LuaValue& key, int depth);
 };
 
+// Monomorphic cache used by generated literal member-access sites. The slow
+// path retains all Lua metatable semantics; only an existing own-property slot
+// is cached, and every mutation/metatable change invalidates it.
+struct LuaMemberCache {
+	LuaValue key;
+	LuaObject* object{nullptr};
+	LuaValue* value{nullptr};
+	uint64_t object_version{0};
+	LuaObject* metatable{nullptr};
+	uint64_t metatable_version{0};
+
+	explicit LuaMemberCache(std::string_view name) : key(name) {}
+	LuaValue get_slow(LuaObject* base);
+	LUAX_FORCE_INLINE LuaValue get(LuaObject* base) {
+		if (base && base == object && value &&
+			base->layout_version == object_version &&
+			base->metatable == metatable &&
+			(!metatable || metatable->layout_version == metatable_version)) [[likely]] {
+			return *value;
+		}
+		return get_slow(base);
+	}
+};
+
 extern LuaObject* _G;
 
 // Global helper functions
@@ -256,12 +288,44 @@ inline long long lua_floor_div(T a, U b) {
 	return static_cast<long long>(res);
 }
 
+LUAX_FORCE_INLINE long long lua_floor_div(long long a, long long b) {
+	if (b == 0) [[unlikely]] return 0;
+	if (a == LLONG_MIN && b == -1) return LLONG_MIN;
+	long long quotient = a / b;
+	long long remainder = a % b;
+	if (remainder != 0 && ((remainder < 0) != (b < 0))) --quotient;
+	return quotient;
+}
+
+LUAX_FORCE_INLINE long long lua_int_add(long long a, long long b) {
+	return static_cast<long long>(static_cast<uint64_t>(a) + static_cast<uint64_t>(b));
+}
+LUAX_FORCE_INLINE long long lua_int_sub(long long a, long long b) {
+	return static_cast<long long>(static_cast<uint64_t>(a) - static_cast<uint64_t>(b));
+}
+LUAX_FORCE_INLINE long long lua_int_mul(long long a, long long b) {
+	return static_cast<long long>(static_cast<uint64_t>(a) * static_cast<uint64_t>(b));
+}
+LUAX_FORCE_INLINE long long lua_int_neg(long long a) {
+	return static_cast<long long>(uint64_t{0} - static_cast<uint64_t>(a));
+}
+inline long long lua_int_shl(long long a, long long b);
+inline long long lua_int_shr(long long a, long long b);
+
 template <typename T, typename U>
 inline long long lua_mod(T a, U b) {
 	if (b == 0) [[unlikely]] return 0;
 	long long res = static_cast<long long>(a) % static_cast<long long>(b);
 	if ((res ^ static_cast<long long>(b)) < 0 && res != 0) res += static_cast<long long>(b);
 	return res;
+}
+
+LUAX_FORCE_INLINE long long lua_mod(long long a, long long b) {
+	if (b == 0) [[unlikely]] return 0;
+	if (a == LLONG_MIN && b == -1) return 0;
+	long long remainder = a % b;
+	if (remainder != 0 && ((remainder < 0) != (b < 0))) remainder += b;
+	return remainder;
 }
 
 inline double lua_mod(double a, double b) {
@@ -1292,6 +1356,18 @@ inline LuaValue LuaObject::get_item(long long idx) {
 	if (!metatable) return LuaValue();
 
 	return get_item_internal(key, 0);
+}
+
+inline long long lua_int_shl(long long a, long long b) {
+	if (b < 0) return b == LLONG_MIN ? 0 : lua_int_shr(a, -b);
+	if (b >= 64) return 0;
+	return static_cast<long long>(static_cast<uint64_t>(a) << static_cast<unsigned>(b));
+}
+
+inline long long lua_int_shr(long long a, long long b) {
+	if (b < 0) return b == LLONG_MIN ? 0 : lua_int_shl(a, -b);
+	if (b >= 64) return 0;
+	return static_cast<long long>(static_cast<uint64_t>(a) >> static_cast<unsigned>(b));
 }
 
 #endif // LUA_OBJECT_HPP

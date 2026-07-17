@@ -51,6 +51,9 @@ This command will:
 *   `-b, --build-dir`: Specify where intermediate files are stored (default is `build`).
 *   `-k, --keep`: Preserve the generated C++ code after compilation.
 *   `-t, --translate-only`: Generate C++ source files but skip the compilation/binary step.
+*   `-O, --opt-level <0|2|3>`: Select the generated C++ optimization level (default is `3`).
+*   `--lto`: Enable link-time optimization for the generated target.
+*   `--native`: Enable architecture-specific tuning with `-march=native`.
 
 Then, simply run the executable:
 
