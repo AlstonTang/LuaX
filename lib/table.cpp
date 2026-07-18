@@ -68,6 +68,7 @@ void table_sort(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 		          }
 		          return lua_less_than(a, b);
 	          });
+	table->note_value_mutation();
 
 	out.clear();
 }
@@ -151,6 +152,7 @@ void table_insert(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 	if (n_args == 2) {
 		// Overload: table.insert(table, value) -> append
 		table->array_part.push_back(args[1]);
+		table->note_structural_mutation();
 	}
 	else if (n_args >= 3) {
 		// Overload: table.insert(table, pos, value)
@@ -159,6 +161,7 @@ void table_insert(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 
 		if (pos >= 1 && pos <= static_cast<long long>(table->array_part.size() + 1)) {
 			table->array_part.insert(table->array_part.begin() + (pos - 1), val);
+			table->note_structural_mutation();
 		}
 		else {
 			// Fallback for sparse insertion
@@ -186,6 +189,7 @@ void table_remove(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 
 	LuaValue removed_val = table->array_part[pos - 1];
 	table->array_part.erase(table->array_part.begin() + (pos - 1));
+	table->note_structural_mutation();
 
 	out.assign({removed_val});
 }

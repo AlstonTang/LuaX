@@ -57,6 +57,10 @@ struct LuaCallable : public LuaRefCounted {
 	virtual LuaValue call1(const LuaValue& a1);
 	virtual LuaValue call2(const LuaValue& a1, const LuaValue& a2);
 	virtual LuaValue call3(const LuaValue& a1, const LuaValue& a2, const LuaValue& a3);
+	virtual void call0_discard();
+	virtual void call1_discard(const LuaValue& a1);
+	virtual void call2_discard(const LuaValue& a1, const LuaValue& a2);
+	virtual void call3_discard(const LuaValue& a1, const LuaValue& a2, const LuaValue& a3);
 };
 
 // Generic template to wrap ANY lambda/callable without std::function overhead
@@ -86,6 +90,7 @@ struct LuaSpecializedCallable<0, FVar, F0> final : public LuaCallable {
 	void call(const LuaValue* args, size_t n, LuaValueVector& out) override { f_var(args, n, out); }
 	LuaValue call0(LuaValueVector& /*out*/) override { return f0(); }
 	LuaValue call0() override { return f0(); }
+	void call0_discard() override { (void)f0(); }
 };
 
 template <typename FVar, typename F1>
@@ -95,6 +100,7 @@ struct LuaSpecializedCallable<1, FVar, F1> final : public LuaCallable {
 	void call(const LuaValue* args, size_t n, LuaValueVector& out) override { f_var(args, n, out); }
 	LuaValue call1(LuaValueVector& /*out*/, const LuaValue& a1) override { return f1(a1); }
 	LuaValue call1(const LuaValue& a1) override { return f1(a1); }
+	void call1_discard(const LuaValue& a1) override { (void)f1(a1); }
 };
 
 template <typename FVar, typename F2>
@@ -104,6 +110,7 @@ struct LuaSpecializedCallable<2, FVar, F2> final : public LuaCallable {
 	void call(const LuaValue* args, size_t n, LuaValueVector& out) override { f_var(args, n, out); }
 	LuaValue call2(LuaValueVector& /*out*/, const LuaValue& a1, const LuaValue& a2) override { return f2(a1, a2); }
 	LuaValue call2(const LuaValue& a1, const LuaValue& a2) override { return f2(a1, a2); }
+	void call2_discard(const LuaValue& a1, const LuaValue& a2) override { (void)f2(a1, a2); }
 };
 
 template <typename FVar, typename F3>
@@ -113,6 +120,7 @@ struct LuaSpecializedCallable<3, FVar, F3> final : public LuaCallable {
 	void call(const LuaValue* args, size_t n, LuaValueVector& out) override { f_var(args, n, out); }
 	LuaValue call3(LuaValueVector& /*out*/, const LuaValue& a1, const LuaValue& a2, const LuaValue& a3) override { return f3(a1, a2, a3); }
 	LuaValue call3(const LuaValue& a1, const LuaValue& a2, const LuaValue& a3) override { return f3(a1, a2, a3); }
+	void call3_discard(const LuaValue& a1, const LuaValue& a2, const LuaValue& a3) override { (void)f3(a1, a2, a3); }
 };
 
 template <size_t Arity, typename FVar, typename FSpec>
@@ -131,10 +139,16 @@ public:
         LuaObjectPool::deallocate(ptr, size);
     }
 
-	struct MetamethodRef {
-		const LuaValue* index;
-		const LuaValue* newindex;
+	enum class Metamethod : unsigned char {
+		Index, NewIndex, Call, Len, Add, Sub, Mul, Div, IDiv, Mod, Pow,
+		Unm, Eq, Lt, Le, Concat, Count
 	};
+	struct MetamethodCacheEntry {
+		LuaValue value;
+		LuaObject* source{nullptr};
+		uint64_t version{0};
+	};
+	struct MetamethodRef { const LuaValue* index; const LuaValue* newindex; };
 	
 	virtual ~LuaObject() = default;
 	
@@ -149,8 +163,10 @@ public:
 	
 	std::vector<LuaValue, PoolAllocator<LuaValue>> array_part;
 	LuaObject* metatable = nullptr;
-	// Changes whenever a cached property address or metatable result may change.
+	// Address stability and semantic mutations are intentionally separate. Value
+	// overwrites preserve cached slots; insertions/deletions/storage migration do not.
 	uint64_t layout_version;
+	uint64_t semantic_version;
 	
 	static const size_t SMALL_TABLE_THRESHOLD = 8; // Shrink threshold to keep small_props small
 
@@ -214,37 +230,16 @@ public:
 	void table_insert(long long pos, const LuaValue& value);
 
 	// Metamethod and property cache
-	LuaValue cached_index;
-	LuaValue cached_newindex;
-	bool metamethods_initialized{false}; 
-	uint64_t cached_metamethod_version{0};
+	MetamethodCacheEntry metamethod_cache[static_cast<size_t>(Metamethod::Count)];
 	
 	// Inside class LuaObject:
 	inline MetamethodRef get_cached_metamethods() {
-		if (!metamethods_initialized) {
-			ensure_metamethods();
-		}
-		return { &cached_index, &cached_newindex };
+		return { &get_metamethod(Metamethod::Index), &get_metamethod(Metamethod::NewIndex) };
 	}
-
-	void ensure_metamethods() {
-		if (metamethods_initialized &&
-			(!metatable || cached_metamethod_version == metatable->layout_version)) return;
-		if (metatable) {
-			cached_index = metatable->get_prop("__index");
-			cached_newindex = metatable->get_prop("__newindex");
-			cached_metamethod_version = metatable->layout_version;
-		} else {
-			cached_index = LuaValue();
-			cached_newindex = LuaValue();
-			cached_metamethod_version = 0;
-		}
-		metamethods_initialized = true;
-	}
-
-	void invalidate_metamethods() {
-		metamethods_initialized = false;
-	}
+	const LuaValue& get_metamethod(Metamethod method);
+	void invalidate_metamethods();
+	void note_value_mutation() { ++semantic_version; }
+	void note_structural_mutation() { ++layout_version; ++semantic_version; }
 
 	// Internal property accessors
 	LuaValue* find_prop(const LuaValue& key);
@@ -270,25 +265,81 @@ private:
 
 // Monomorphic cache used by generated literal member-access sites. The slow
 // path retains all Lua metatable semantics; only an existing own-property slot
-// is cached, and every mutation/metatable change invalidates it.
+// or a safe one-hop table-backed __index slot is cached. Structural and relevant
+// metatable changes invalidate it; ordinary value overwrites preserve the slot.
+inline LuaObject* get_object(const LuaValue& value);
+LuaValue lua_get_member(const LuaValue& base, const LuaValue& key);
+
 struct LuaMemberCache {
 	LuaValue key;
 	LuaObject* object{nullptr};
 	LuaValue* value{nullptr};
 	uint64_t object_version{0};
+	LuaObject* value_owner{nullptr};
+	uint64_t value_owner_version{0};
 	LuaObject* metatable{nullptr};
 	uint64_t metatable_version{0};
 
 	explicit LuaMemberCache(std::string_view name) : key(name) {}
 	LuaValue get_slow(LuaObject* base);
+	LuaValue get(const LuaValue& base);
+	void set_slow(LuaObject* base, const LuaValue& new_value);
+	void set(LuaObject* base, const LuaValue& new_value) {
+		if (base && base == object && value && value_owner == base && !new_value.is_nil() &&
+			base->layout_version == object_version) [[likely]] {
+			*value = new_value;
+			base->note_value_mutation();
+			return;
+		}
+		set_slow(base, new_value);
+	}
+	void set(const LuaValue& base, const LuaValue& new_value) {
+		set(get_object(base), new_value);
+	}
 	LUAX_FORCE_INLINE LuaValue get(LuaObject* base) {
 		if (base && base == object && value &&
-			base->layout_version == object_version &&
+			base->layout_version == object_version && value_owner &&
+			value_owner->layout_version == value_owner_version &&
 			base->metatable == metatable &&
-			(!metatable || metatable->layout_version == metatable_version)) [[likely]] {
+			(!metatable || metatable->semantic_version == metatable_version)) [[likely]] {
 			return *value;
 		}
 		return get_slow(base);
+	}
+};
+
+// Monomorphic cache for generated t[k] sites. It caches only an existing own
+// slot, so all metatable and missing-key cases retain the generic slow path.
+struct LuaAccessCache {
+	LuaValue key;
+	LuaObject* object{nullptr};
+	LuaValue* value{nullptr};
+	uint64_t object_version{0};
+	bool initialized{false};
+
+	LuaValue get_slow(LuaObject* base, const LuaValue& lookup_key);
+	LUAX_FORCE_INLINE LuaValue get(LuaObject* base, const LuaValue& lookup_key) {
+		if (initialized && base == object && value && base &&
+			base->layout_version == object_version && LuaValueEq{}(key, lookup_key)) [[likely]]
+			return *value;
+		return get_slow(base, lookup_key);
+	}
+	LuaValue get(const LuaValue& base, const LuaValue& lookup_key) {
+		if (base.index() == INDEX_OBJECT) return get(base.get<LuaObject*>(), lookup_key);
+		return lua_get_member(base, lookup_key);
+	}
+	void set_slow(LuaObject* base, const LuaValue& lookup_key, const LuaValue& new_value);
+	void set(LuaObject* base, const LuaValue& lookup_key, const LuaValue& new_value) {
+		if (initialized && base == object && value && base && !new_value.is_nil() &&
+			base->layout_version == object_version && LuaValueEq{}(key, lookup_key)) [[likely]] {
+			*value = new_value;
+			base->note_value_mutation();
+			return;
+		}
+		set_slow(base, lookup_key, new_value);
+	}
+	void set(const LuaValue& base, const LuaValue& lookup_key, const LuaValue& new_value) {
+		set(get_object(base), lookup_key, new_value);
 	}
 };
 
@@ -439,8 +490,8 @@ inline LuaCallable* get_callable(const LuaValue& value) {
 
 	if (idx == INDEX_OBJECT) [[unlikely]] {
 		auto* obj = value.get<LuaObject*>();
-		if (obj && obj->metatable) {
-			LuaValue call_handler = obj->metatable->get_item("__call");
+		if (obj) {
+			const LuaValue& call_handler = obj->get_metamethod(LuaObject::Metamethod::Call);
 			if (call_handler.index() == INDEX_FUNCTION || call_handler.index() == INDEX_CFUNCTION) {
 				return get_callable(call_handler);
 			}
@@ -517,27 +568,67 @@ inline LuaValue lua_call3(const LuaValue& callable, LuaValueVector& out, const L
 }
 
 inline LuaValue lua_call0(const LuaValue& callable) {
-	if (callable.index() == INDEX_FUNCTION) return callable.get<LuaCallable*>()->call0();
+	if ((callable.raw_data() & TAG_MASK) == TAG_FUNCTION) [[likely]]
+		return reinterpret_cast<LuaCallable*>(callable.raw_data() & PAYLOAD_MASK)->call0();
 	LuaRetBufGuard guard;
 	return lua_call0(callable, guard.buf);
 }
 
 inline LuaValue lua_call1(const LuaValue& callable, const LuaValue& a1) {
-	if (callable.index() == INDEX_FUNCTION) return callable.get<LuaCallable*>()->call1(a1);
+	if ((callable.raw_data() & TAG_MASK) == TAG_FUNCTION) [[likely]]
+		return reinterpret_cast<LuaCallable*>(callable.raw_data() & PAYLOAD_MASK)->call1(a1);
 	LuaRetBufGuard guard;
 	return lua_call1(callable, guard.buf, a1);
 }
 
 inline LuaValue lua_call2(const LuaValue& callable, const LuaValue& a1, const LuaValue& a2) {
-	if (callable.index() == INDEX_FUNCTION) return callable.get<LuaCallable*>()->call2(a1, a2);
+	if ((callable.raw_data() & TAG_MASK) == TAG_FUNCTION) [[likely]]
+		return reinterpret_cast<LuaCallable*>(callable.raw_data() & PAYLOAD_MASK)->call2(a1, a2);
 	LuaRetBufGuard guard;
 	return lua_call2(callable, guard.buf, a1, a2);
 }
 
 inline LuaValue lua_call3(const LuaValue& callable, const LuaValue& a1, const LuaValue& a2, const LuaValue& a3) {
-	if (callable.index() == INDEX_FUNCTION) return callable.get<LuaCallable*>()->call3(a1, a2, a3);
+	if ((callable.raw_data() & TAG_MASK) == TAG_FUNCTION) [[likely]]
+		return reinterpret_cast<LuaCallable*>(callable.raw_data() & PAYLOAD_MASK)->call3(a1, a2, a3);
 	LuaRetBufGuard guard;
 	return lua_call3(callable, guard.buf, a1, a2, a3);
+}
+
+inline void lua_call0_discard(const LuaValue& callable) {
+	if ((callable.raw_data() & TAG_MASK) == TAG_FUNCTION) [[likely]] {
+		reinterpret_cast<LuaCallable*>(callable.raw_data() & PAYLOAD_MASK)->call0_discard();
+		return;
+	}
+	LuaRetBufGuard guard;
+	(void)lua_call0(callable, guard.buf);
+}
+
+inline void lua_call1_discard(const LuaValue& callable, const LuaValue& a1) {
+	if ((callable.raw_data() & TAG_MASK) == TAG_FUNCTION) [[likely]] {
+		reinterpret_cast<LuaCallable*>(callable.raw_data() & PAYLOAD_MASK)->call1_discard(a1);
+		return;
+	}
+	LuaRetBufGuard guard;
+	(void)lua_call1(callable, guard.buf, a1);
+}
+
+inline void lua_call2_discard(const LuaValue& callable, const LuaValue& a1, const LuaValue& a2) {
+	if ((callable.raw_data() & TAG_MASK) == TAG_FUNCTION) [[likely]] {
+		reinterpret_cast<LuaCallable*>(callable.raw_data() & PAYLOAD_MASK)->call2_discard(a1, a2);
+		return;
+	}
+	LuaRetBufGuard guard;
+	(void)lua_call2(callable, guard.buf, a1, a2);
+}
+
+inline void lua_call3_discard(const LuaValue& callable, const LuaValue& a1, const LuaValue& a2, const LuaValue& a3) {
+	if ((callable.raw_data() & TAG_MASK) == TAG_FUNCTION) [[likely]] {
+		reinterpret_cast<LuaCallable*>(callable.raw_data() & PAYLOAD_MASK)->call3_discard(a1, a2, a3);
+		return;
+	}
+	LuaRetBufGuard guard;
+	(void)lua_call3(callable, guard.buf, a1, a2, a3);
 }
 
 // Helpers
@@ -645,8 +736,8 @@ inline void call_lua_value(const LuaValue& callable, const LuaValue* args, size_
 	size_t idx = callable.index();
 	if (idx == INDEX_OBJECT) [[unlikely]] {
 		const auto& obj = callable.get<LuaObject*>();
-		if (obj && obj->metatable) {
-			LuaValue call_handler = obj->metatable->get_item("__call");
+		if (obj) {
+			const LuaValue& call_handler = obj->get_metamethod(LuaObject::Metamethod::Call);
 			if (is_lua_truthy(call_handler)) {
 				if (n_args <= 7) [[likely]] {
 					LuaValue stack_args[8];
@@ -992,10 +1083,34 @@ inline bool is_integer(const LuaValue& v) {
 	return v.index() == INDEX_INTEGER;
 }
 
+inline bool lua_try_binary_metamethod(const LuaValue& a, const LuaValue& b,
+		LuaObject::Metamethod method, LuaValue& result) {
+	if (a.index() == INDEX_OBJECT) {
+		const LuaValue& handler = a.get<LuaObject*>()->get_metamethod(method);
+		if (!handler.is_nil()) { result = lua_call2(handler, a, b); return true; }
+	}
+	if (b.index() == INDEX_OBJECT) {
+		const LuaValue& handler = b.get<LuaObject*>()->get_metamethod(method);
+		if (!handler.is_nil()) { result = lua_call2(handler, a, b); return true; }
+	}
+	return false;
+}
+
+inline LuaValue lua_arith_error_or_metamethod(const LuaValue& a, const LuaValue& b,
+		LuaObject::Metamethod method) {
+	LuaValue result;
+	if (lua_try_binary_metamethod(a, b, method, result)) return result;
+	throw std::runtime_error("attempt to perform arithmetic on a " + get_lua_type_name(a) + " value");
+}
+
 inline LuaValue operator-(const LuaValue& a) {
 	if (a.index() == INDEX_INTEGER) [[likely]] return -a.get<long long>();
 	if (a.index() == INDEX_DOUBLE) [[likely]] return -a.get<double>();
-	return -to_double(a);
+	if (a.index() == INDEX_OBJECT) {
+		const LuaValue& handler = a.get<LuaObject*>()->get_metamethod(LuaObject::Metamethod::Unm);
+		if (!handler.is_nil()) return lua_call2(handler, a, a);
+	}
+	throw std::runtime_error("attempt to perform arithmetic on a " + get_lua_type_name(a) + " value");
 }
 
 inline LuaValue operator+(const LuaValue& a, const LuaValue& b) {
@@ -1016,7 +1131,7 @@ inline LuaValue operator+(const LuaValue& a, const LuaValue& b) {
 			return a.get<double>() + b.get<double>();
 
 		default: [[unlikely]]
-			return to_double(a) + to_double(b);
+			return lua_arith_error_or_metamethod(a, b, LuaObject::Metamethod::Add);
 	}
 }
 // ... repeat pattern for - and * ...
@@ -1052,7 +1167,7 @@ inline LuaValue operator-(const LuaValue& a, const LuaValue& b) {
 			return a.get<double>() - b.get<double>();
 
 		default: [[unlikely]]
-			return to_double(a) - to_double(b);
+			return lua_arith_error_or_metamethod(a, b, LuaObject::Metamethod::Sub);
 	}
 }
 
@@ -1085,7 +1200,7 @@ inline LuaValue operator*(const LuaValue& a, const LuaValue& b) {
 			return a.get<double>() * b.get<double>();
 
 		default: [[unlikely]]
-			return to_double(a) * to_double(b);
+			return lua_arith_error_or_metamethod(a, b, LuaObject::Metamethod::Mul);
 	}
 }
 
@@ -1101,6 +1216,8 @@ inline LuaValue operator*(long long a, const LuaValue& b) {
 }
 
 inline LuaValue operator/(const LuaValue& a, const LuaValue& b) {
+	if (a.index() == INDEX_OBJECT || b.index() == INDEX_OBJECT)
+		return lua_arith_error_or_metamethod(a, b, LuaObject::Metamethod::Div);
 	return to_double(a) / to_double(b);
 }
 inline LuaValue operator/(const LuaValue& a, double b) { return to_double(a) / b; }
@@ -1113,7 +1230,25 @@ inline LuaValue operator%(const LuaValue& a, const LuaValue& b) {
 		if (bv == 0) return 0.0;
 		return av % bv;
 	}
+	if (a.index() == INDEX_OBJECT || b.index() == INDEX_OBJECT)
+		return lua_arith_error_or_metamethod(a, b, LuaObject::Metamethod::Mod);
 	return std::fmod(to_double(a), to_double(b));
+}
+
+inline LuaValue lua_floor_div(const LuaValue& a, const LuaValue& b) {
+	if (a.index() == INDEX_OBJECT || b.index() == INDEX_OBJECT)
+		return lua_arith_error_or_metamethod(a, b, LuaObject::Metamethod::IDiv);
+	if (a.index() == INDEX_INTEGER && b.index() == INDEX_INTEGER)
+		return lua_floor_div(a.get<long long>(), b.get<long long>());
+	return std::floor(to_double(a) / to_double(b));
+}
+
+inline LuaValue lua_mod(const LuaValue& a, const LuaValue& b) { return a % b; }
+
+inline LuaValue lua_power(const LuaValue& a, const LuaValue& b) {
+	if (a.index() == INDEX_OBJECT || b.index() == INDEX_OBJECT)
+		return lua_arith_error_or_metamethod(a, b, LuaObject::Metamethod::Pow);
+	return std::pow(to_double(a), to_double(b));
 }
 
 inline LuaValue operator~(const LuaValue& a) {
@@ -1145,13 +1280,9 @@ inline LuaValue lua_get_length(const LuaValue& val) {
 	if (val.index() == INDEX_STRING) return static_cast<long long>(val.get<std::string_view>().length());
 	if (val.index() == INDEX_OBJECT) {
 		auto* obj = val.get<LuaObject*>();
-		if (obj->metatable) {
-			auto len_meta = obj->metatable->get_item("__len");
-			if (!len_meta.is_nil()) {
-				LuaValueVector res;
-				call_lua_value(len_meta, &val, 1, res);
-				return res.empty() ? LuaValue() : res[0];
-			}
+		const LuaValue& len_meta = obj->get_metamethod(LuaObject::Metamethod::Len);
+		if (!len_meta.is_nil()) {
+			return lua_call1(len_meta, val);
 		}
 		return static_cast<long long>(obj->array_part.size());
 	}
@@ -1162,14 +1293,9 @@ inline long long lua_get_length_int(const LuaValue& val) {
 	if (val.index() == INDEX_STRING) return static_cast<long long>(val.get<std::string_view>().length());
 	if (val.index() == INDEX_OBJECT) {
 		auto* obj = val.get<LuaObject*>();
-		if (obj->metatable) {
-			auto len_meta = obj->metatable->get_item("__len");
-			if (!len_meta.is_nil()) {
-				LuaValueVector res;
-				call_lua_value(len_meta, &val, 1, res);
-				LuaValue ret = res.empty() ? LuaValue() : res[0];
-				return static_cast<long long>(to_double(ret));
-			}
+		const LuaValue& len_meta = obj->get_metamethod(LuaObject::Metamethod::Len);
+		if (!len_meta.is_nil()) {
+			return static_cast<long long>(to_double(lua_call1(len_meta, val)));
 		}
 		return static_cast<long long>(obj->array_part.size());
 	}
@@ -1325,7 +1451,15 @@ inline bool lua_equals(const LuaValue& a, const LuaValue& b) {
 			if (a_ptr == b_ptr) return true;
 			return a.get<std::string_view>() == b.get<std::string_view>();
 		}
-		case INDEX_OBJECT:  return a.get<LuaObject*>() == b.get<LuaObject*>();
+		case INDEX_OBJECT: {
+			auto* left = a.get<LuaObject*>();
+			auto* right = b.get<LuaObject*>();
+			const LuaValue& left_eq = left->get_metamethod(LuaObject::Metamethod::Eq);
+			if (!left_eq.is_nil()) return is_lua_truthy(lua_call2(left_eq, a, b));
+			const LuaValue& right_eq = right->get_metamethod(LuaObject::Metamethod::Eq);
+			if (!right_eq.is_nil()) return is_lua_truthy(lua_call2(right_eq, a, b));
+			return false;
+		}
 		case INDEX_CFUNCTION: return a.get<LuaCFunction>().ptr == b.get<LuaCFunction>().ptr;
 		default:            return false;
 	}

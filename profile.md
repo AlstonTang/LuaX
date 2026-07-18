@@ -240,3 +240,81 @@ Determinism and verification:
 - `clean_compile_self.sh` completed, the native self-transpilation compiled, and
   `tests/main.lua`, `tests/test_patterns.lua`, and `tests/test_call_abi.lua` passed
   after native transpilation.
+
+# Generated runtime fast paths (2026-07-18)
+
+Environment:
+
+- Linux 7.0.0-28-generic x86_64
+- GCC 13.3.0
+- Lua 5.4.6
+- `-O3`, C++20, two compile jobs for compile-time measurements
+- Ten runs per runtime group, with the median reported below
+
+The benchmark is `tests/benchmark_runtime.lua`. Its loop count and selector come
+from command-line arguments, each run prints an observable checksum, and compared
+groups use the same seeds in the baseline and optimized build.
+
+```sh
+./bench 1000000 101 calls
+./bench 1000000 101 tables
+./bench 1000000 101 methods
+./bench 2000000 101 metatables
+./bench 1000000 101 mixed
+```
+
+The baseline was commit `9d28957`. Both executables were generated from their
+respective translators and compiled directly with GCC against their respective
+runtime headers and sources.
+
+| Runtime group | Baseline median | Optimized median | Improvement |
+| --- | ---: | ---: | ---: |
+| Fixed/dynamic/adapted calls | 0.06211 s | 0.05150 s | 17.1% |
+| Literal and dynamic table access | 0.07688 s | 0.02831 s | 63.2% |
+| Method calls | 0.03501 s | 0.02506 s | 28.4% |
+| Functional `__index` | 0.09485 s | 0.07919 s | 16.5% |
+
+The targeted-group geometric-mean improvement is 34.7%. The optimized mixed
+suite median was 0.16919 s. Arithmetic metamethods are included in the mixed
+checksum but not compared with `9d28957`, because that baseline did not implement
+their Lua semantics. Checksums matched for every directly compared run.
+
+| Representative check | Baseline | Optimized | Change |
+| --- | ---: | ---: | ---: |
+| Formatted interpreter self-transpilation, ten-run median | 0.16 s | 0.16 s | 0.0% |
+| Generated self-transpiler `.cpp` + `.hpp` | 1,046,660 bytes | 1,042,716 bytes | -0.4% |
+| Clean self-transpiler CMake build, 2 jobs | 19.54 s | 22.13 s | +13.3% |
+
+Verification commands:
+
+```sh
+./clean_compile_self.sh
+./build/luax -t src/luax.lua -b /tmp/luax-native -o /tmp/luax-shared/luax
+cmake -S /tmp/luax-native -B /tmp/luax-native
+cmake --build /tmp/luax-native -j2
+./build/luax tests/test_runtime_fastpaths.lua -b /tmp/runtime-test -o /tmp/runtime-test-bin
+./build/luax tests/test_call_abi.lua -b /tmp/call-test -o /tmp/call-test-bin
+```
+
+Lua 5.4 and native self-transpilation produced byte-identical `.cpp`, `.hpp`,
+and `CMakeLists.txt` output. The native output compiled successfully. The runtime
+differential test, call ABI test, main integration test, pattern test, and
+formatter test all passed after native transpilation.
+
+Retained experiments:
+
+- Separate structural and semantic versions, so value overwrites retain cached
+  addresses while metamethod handler caches still observe mutations.
+- Per-site literal, dynamic, method, assignment, and safe table-backed `__index`
+  caches.
+- Versioned call, length, arithmetic, comparison, equality, concatenation,
+  `__index`, and `__newindex` handlers with small allocation-free calls.
+- Direct fixed-arity calls with Lua-compatible missing and extra arguments, plus
+  source-compatible discard overloads.
+
+Rejected experiment:
+
+- One named global declaration per access-site cache. It grew representative
+  source to 1,338,839 bytes and exceeded the 3% self-transpilation regression
+  allowance. Deterministic cache arrays retained the runtime wins and removed
+  both regressions.

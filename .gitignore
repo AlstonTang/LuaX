@@ -18,6 +18,8 @@ test*
 !tests/test_patterns.lua
 !tests/test_formatter.lua
 !tests/test_call_abi.lua
+!tests/test_runtime_fastpaths.lua
+!tests/benchmark_runtime.lua
 
 # CMake artifacts
 CMakeCache.txt

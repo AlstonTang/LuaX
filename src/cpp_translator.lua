@@ -83,6 +83,7 @@ function TranslatorContext:new(translator, for_header, current_module_object_nam
 	ctx.strings_to_cache = {}     -- Set of strings that passed the threshold
 	ctx.global_identifier_caches = {}
 	ctx.member_access_caches = {}
+	ctx.dynamic_access_caches = {}
 	ctx.current_return_stmt = is_main_script and "goto luax_main_exit;" or "return out_result;"
 	ctx.uses_ret_buf = false
 	ctx.stmt_stack = {{}} 
@@ -271,9 +272,15 @@ function TranslatorContext:get_global_cache(name)
 end
 
 function TranslatorContext:get_member_access_cache(name)
-	local cache = "_member_cache_" .. self:get_unique_id()
-	self.member_access_caches[cache] = name
-	return cache
+	local index = #self.member_access_caches + 1
+	self.member_access_caches[index] = name
+	return "_mc[" .. (index - 1) .. "]"
+end
+
+function TranslatorContext:get_dynamic_access_cache()
+	local index = #self.dynamic_access_caches + 1
+	self.dynamic_access_caches[index] = true
+	return "_ac[" .. (index - 1) .. "]"
 end
 
 function TranslatorContext:add_statement(stmt)
@@ -391,7 +398,7 @@ local function build_args_code(ctx, node, start_index, depth, self_arg)
 			end
 		end
 		
-		return vec_var, true, (count - start_index + 1 + (self_arg and 1 or 0))
+		return vec_var, true, (count - start_index + 1 + (self_arg and 1 or 0)), nil
 	else
 		local arg_list = {}
 		local arg_count = 0
@@ -407,7 +414,7 @@ local function build_args_code(ctx, node, start_index, depth, self_arg)
 			arg_count = arg_count + 1
 		end
 		
-		return table.concat(arg_list, ", "), false, arg_count
+		return table.concat(arg_list, ", "), false, arg_count, arg_list
 	end
 end
 
@@ -417,14 +424,15 @@ local function translate_assignment_target(ctx, var_node, value_code, depth)
 		local member_node = var_node[5][2]
 		local translated_base = translate_node(ctx, base_node, depth + 1)
 		local member_name = member_node[3]
-		local member_cache_var = ctx:get_string_cache(member_name)
-		return "get_object(" .. translated_base .. ")->set(" .. member_cache_var .. ", " .. value_code .. ");\n"
+		local member_cache = ctx:get_member_access_cache(member_name)
+		return member_cache .. ".set(" .. translated_base .. ", " .. value_code .. ");\n"
 	elseif var_node[1] == "table_index_expression" then
 		local base_node = var_node[5][1]
 		local index_node = var_node[5][2]
 		local translated_base = translate_node(ctx, base_node, depth + 1)
 		local translated_index = translate_node(ctx, index_node, depth + 1)
-		return "get_object(" .. translated_base .. ")->set_item(" .. translated_index .. ", " .. value_code .. ");\n"
+		local access_cache = ctx:get_dynamic_access_cache()
+		return access_cache .. ".set(" .. translated_base .. ", " .. translated_index .. ", " .. value_code .. ");\n"
 	else
 		local var_name = var_node[3]
 		local declaration_prefix = ""
@@ -680,6 +688,7 @@ register_handler("binary_expression", function(ctx, node, depth)
 	elseif operator == "%" then
 		return "lua_mod(" .. left .. ", " .. right .. ")", math_type
 	elseif operator == "^" then
+		if math_type == "LuaValue" then return "lua_power(" .. left .. ", " .. right .. ")", "LuaValue" end
 		return "std::pow(" .. left .. ", " .. right .. ")", "double"
 	elseif operator == "&" then
 		return "(" .. left .. " & " .. right .. ")", "long long"
@@ -780,7 +789,8 @@ register_handler("member_expression", function(ctx, node, depth)
 		return access, "LuaValue"
 	end
 	
-	return "lua_get_member(" .. base_code .. ", " .. member_expr .. ")"
+	local cache = ctx:get_member_access_cache(member_name)
+	return cache .. ".get(" .. base_code .. ")", "LuaValue"
 end)
 
 register_handler("table_index_expression", function(ctx, node, depth)
@@ -788,7 +798,8 @@ register_handler("table_index_expression", function(ctx, node, depth)
 	local index_node = node[5][2]
 	local translated_base = translate_node(ctx, base_node, depth + 1)
 	local translated_index = translate_node(ctx, index_node, depth + 1)
-	return "lua_get_member(" .. translated_base .. ", " .. translated_index .. ")"
+	local cache = ctx:get_dynamic_access_cache()
+	return cache .. ".get(" .. translated_base .. ", " .. translated_index .. ")"
 end)
 
 register_handler("expression_list", function(ctx, node, depth)
@@ -1140,7 +1151,7 @@ register_handler("call_expression", function(ctx, node, depth, opts)
 		end
 	end
 	
-	local args_code, is_vector, num_args = build_args_code(ctx, node, 2, depth, nil)
+	local args_code, is_vector, num_args, arg_list = build_args_code(ctx, node, 2, depth, nil)
 	local translated_func_access
 	local is_known_local = false
 	local is_direct_callable = false
@@ -1148,7 +1159,7 @@ register_handler("call_expression", function(ctx, node, depth, opts)
 	if func_node[1] == "identifier" then
 		local decl_info = ctx:is_declared(func_node[3])
 		if decl_info then
-			is_known_local = true
+			is_known_local = type(decl_info) == "table" and decl_info.is_ptr or false
 			if type(decl_info) == "table" and decl_info.is_direct_callable then
 				is_direct_callable = true
 				direct_callable_info = decl_info
@@ -1171,9 +1182,21 @@ register_handler("call_expression", function(ctx, node, depth, opts)
 	
 	-- Direct callable path: call the auto lambda directly without virtual dispatch
 	if is_direct_callable then
-		if not opts.multiret and not is_vector and num_args == direct_callable_info.arity and direct_callable_info.has_specialized then
+		if not opts.multiret and not is_vector and direct_callable_info.has_specialized then
 			-- Use the specialized lambda for single-return, small arity calls
-			local call_expr = direct_callable_info.specialized_name .. "(" .. args_code .. ")"
+			local specialized_args = args_code
+			if num_args ~= direct_callable_info.arity then
+				local evaluated = {}
+				for i = 1, num_args do
+					local temp = "call_arg_" .. ctx:get_unique_id()
+					ctx:add_statement("LuaValue " .. temp .. " = " .. arg_list[i] .. ";\n")
+					evaluated[i] = temp
+				end
+				local adapted = {}
+				for i = 1, direct_callable_info.arity do adapted[i] = evaluated[i] or "LuaValue()" end
+				specialized_args = table.concat(adapted, ", ")
+			end
+			local call_expr = direct_callable_info.specialized_name .. "(" .. specialized_args .. ")"
 			local result_type = direct_callable_info.native_signature and direct_callable_info.native_signature.return_type or "LuaValue"
 			if opts.no_temp then
 				return call_expr, result_type
@@ -1220,7 +1243,11 @@ register_handler("call_expression", function(ctx, node, depth, opts)
 		if opts.no_temp then
 			return call_expr, "LuaValue"
 		elseif opts.discard then
-			ctx:add_statement(call_expr .. ";\n")
+			if is_known_local then
+				ctx:add_statement("get_callable(" .. translated_func_access .. ")->call" .. num_args .. "_discard(" .. args_code .. ");\n")
+			else
+				ctx:add_statement("lua_call" .. num_args .. "_discard(" .. translated_func_access .. (args_code ~= "" and (", " .. args_code) or "") .. ");\n")
+			end
 			return ""
 		else
 			local temp_var = "call_res_" .. ctx:get_unique_id()
@@ -1382,31 +1409,35 @@ register_handler("method_call_expression", function(ctx, node, depth, opts)
 		if res then return res end
 	end
 	
+	-- A local receiver does not prove that its method is a plain function: Lua
+	-- permits callable tables through __call, so method dispatch stays generic.
 	local is_known_local_base = false
-	if base_node[1] == "identifier" then
-		local decl_info = ctx:is_declared(base_node[3])
-		if decl_info then
-			is_known_local_base = true
-		end
-	end
 	
 	local base_code = translate_node(ctx, base_node, depth + 1)
-	local method_cache_var = ctx:get_string_cache(method_name)
+	local base_temp = "_mb" .. ctx:get_unique_id()
+	ctx:add_statement("auto " .. base_temp .. " = " .. base_code .. ";\n")
+	base_code = base_temp
+	local method_cache = ctx:get_member_access_cache(method_name)
+	local method_lookup = method_cache .. ".get(" .. base_code .. ")"
 	
 	local args_code, is_vector, num_args = build_args_code(ctx, node, 3, depth, base_code)
 	
 	if not opts.multiret and not is_vector and num_args <= 3 then
 		local call_expr
 		if is_known_local_base then
-			call_expr = "get_callable(lua_get_member(" .. base_code .. ", " .. method_cache_var .. "))->call" .. num_args .. "(" .. args_code .. ")"
+			call_expr = "get_callable(" .. method_lookup .. ")->call" .. num_args .. "(" .. args_code .. ")"
 		else
-			call_expr = "lua_call" .. num_args .. "(lua_get_member(" .. base_code .. ", " .. method_cache_var .. ")" .. (args_code ~= "" and (", " .. args_code) or "") .. ")"
+			call_expr = "lua_call" .. num_args .. "(" .. method_lookup .. (args_code ~= "" and (", " .. args_code) or "") .. ")"
 		end
 		
 		if opts.no_temp then
 			return call_expr, "LuaValue"
 		elseif opts.discard then
-			ctx:add_statement(call_expr .. ";\n")
+			if is_known_local_base then
+				ctx:add_statement("get_callable(" .. method_lookup .. ")->call" .. num_args .. "_discard(" .. args_code .. ");\n")
+			else
+				ctx:add_statement("lua_call" .. num_args .. "_discard(" .. method_lookup .. (args_code ~= "" and (", " .. args_code) or "") .. ");\n")
+			end
 			return ""
 		else
 			local temp_var = "mcall_res_" .. ctx:get_unique_id()
@@ -1415,17 +1446,17 @@ register_handler("method_call_expression", function(ctx, node, depth, opts)
 		end
 	elseif is_vector then
 		if is_known_local_base then
-			ctx:add_statement("get_callable(lua_get_member(" .. base_code .. ", " .. method_cache_var .. "))->call(" .. args_code .. ".data(), " .. args_code .. ".size(), " .. ctx:use_ret_buf() .. ");\n")
+			ctx:add_statement("get_callable(" .. method_lookup .. ")->call(" .. args_code .. ".data(), " .. args_code .. ".size(), " .. ctx:use_ret_buf() .. ");\n")
 		else
-			ctx:add_statement("call_lua_value(lua_get_member(" .. base_code .. ", " .. method_cache_var .. "), " .. args_code .. ".data(), " .. args_code .. ".size(), " .. ctx:use_ret_buf() .. ");\n")
+			ctx:add_statement("call_lua_value(" .. method_lookup .. ", " .. args_code .. ".data(), " .. args_code .. ".size(), " .. ctx:use_ret_buf() .. ");\n")
 		end
 	else
 		if is_known_local_base then
 			local args_arr = "args_" .. ctx:get_unique_id()
 			ctx:add_statement("const LuaValue " .. args_arr .. "[] = {" .. args_code .. "};\n")
-			ctx:add_statement("get_callable(lua_get_member(" .. base_code .. ", " .. method_cache_var .. "))->call(" .. args_arr .. ", " .. num_args .. ", " .. ctx:use_ret_buf() .. ");\n")
+			ctx:add_statement("get_callable(" .. method_lookup .. ")->call(" .. args_arr .. ", " .. num_args .. ", " .. ctx:use_ret_buf() .. ");\n")
 		else
-			ctx:add_statement("call_lua_value(lua_get_member(" .. base_code .. ", " .. method_cache_var .. "), " .. ctx:use_ret_buf() .. ", " .. args_code .. ");\n")
+			ctx:add_statement("call_lua_value(" .. method_lookup .. ", " .. ctx:use_ret_buf() .. ", " .. args_code .. ");\n")
 		end
 	end
 	
@@ -2223,15 +2254,15 @@ end)
 --------------------------------------------------------------------------------
 
 local function emit_cache_declarations(ctx)
-	local global_code = ""
-	local local_code = ""
+	local global_parts = {}
+	local local_parts = {}
 
 	local sorted_strings = {}
 	for s, _ in pairs(ctx.string_literals) do table.insert(sorted_strings, s) end
 	table.sort(sorted_strings)
 	for _, s in ipairs(sorted_strings) do
 		local var = ctx.string_literals[s]
-		global_code = global_code .. "static const LuaValue " .. var .. " = std::string_view(\"" .. escape_cpp_string(s) .. "\");\n"
+		global_parts[#global_parts + 1] = "static const LuaValue " .. var .. " = std::string_view(\"" .. escape_cpp_string(s) .. "\");\n"
 	end
 
 	local sorted_globals = {}
@@ -2239,17 +2270,22 @@ local function emit_cache_declarations(ctx)
 	table.sort(sorted_globals)
 	for _, name in ipairs(sorted_globals) do
 		local var = ctx.global_identifier_caches[name]
-		local_code = local_code .. "static const LuaValue " .. var .. " = _G->get_item(\"" .. name .. "\");\n"
+		local_parts[#local_parts + 1] = "static const LuaValue " .. var .. " = _G->get_item(\"" .. name .. "\");\n"
 	end
 
-	local sorted_member_caches = {}
-	for cache, _ in pairs(ctx.member_access_caches) do table.insert(sorted_member_caches, cache) end
-	table.sort(sorted_member_caches)
-	for _, cache in ipairs(sorted_member_caches) do
-		global_code = global_code .. "static thread_local LuaMemberCache " .. cache .. "(\"" .. escape_cpp_string(ctx.member_access_caches[cache]) .. "\");\n"
+	if #ctx.member_access_caches > 0 then
+		local initializers = {}
+		for i, name in ipairs(ctx.member_access_caches) do
+			initializers[i] = "LuaMemberCache(\"" .. escape_cpp_string(name) .. "\")"
+		end
+		global_parts[#global_parts + 1] = "static thread_local LuaMemberCache _mc[] = {" .. table.concat(initializers, ", ") .. "};\n"
 	end
 
-	return global_code, local_code
+	if #ctx.dynamic_access_caches > 0 then
+		global_parts[#global_parts + 1] = "static thread_local LuaAccessCache _ac[" .. #ctx.dynamic_access_caches .. "];\n"
+	end
+
+	return table.concat(global_parts), table.concat(local_parts)
 end
 
 function CppTranslator:new()

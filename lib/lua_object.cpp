@@ -13,7 +13,8 @@
 
 static std::atomic<uint64_t> next_layout_version{1};
 
-LuaObject::LuaObject() : layout_version(next_layout_version.fetch_add(1, std::memory_order_relaxed)) {}
+LuaObject::LuaObject()
+	: layout_version(next_layout_version.fetch_add(1, std::memory_order_relaxed)), semantic_version(1) {}
 
 const std::string* intern_string_ptr(std::string_view sv);
 
@@ -198,13 +199,36 @@ void LuaObject::set(std::string_view key, const LuaValue& value) {
 
 void LuaObject::set_metatable(LuaObject* mt) {
 	metatable = mt;
-	++layout_version;
+	note_structural_mutation();
 	invalidate_metamethods();
+}
+
+const LuaValue& LuaObject::get_metamethod(Metamethod method) {
+	static constexpr std::string_view names[] = {
+		"__index", "__newindex", "__call", "__len", "__add", "__sub", "__mul", "__div",
+		"__idiv", "__mod", "__pow", "__unm", "__eq", "__lt", "__le", "__concat"
+	};
+	auto& entry = metamethod_cache[static_cast<size_t>(method)];
+	if (!metatable) {
+		if (entry.source) entry = {};
+		return entry.value;
+	}
+	if (entry.source != metatable || entry.version != metatable->semantic_version) [[unlikely]] {
+		entry.value = metatable->get_prop(names[static_cast<size_t>(method)]);
+		entry.source = metatable;
+		entry.version = metatable->semantic_version;
+	}
+	return entry.value;
+}
+
+void LuaObject::invalidate_metamethods() {
+	for (auto& entry : metamethod_cache) entry = {};
 }
 
 LuaValue LuaMemberCache::get_slow(LuaObject* base) {
 	object = nullptr;
 	value = nullptr;
+	value_owner = nullptr;
 	if (!base) return LuaValue();
 
 	LuaValue result = base->get_item(key);
@@ -212,11 +236,84 @@ LuaValue LuaMemberCache::get_slow(LuaObject* base) {
 	if (own && !own->is_nil()) {
 		object = base;
 		value = own;
+		value_owner = base;
+		value_owner_version = base->layout_version;
 		object_version = base->layout_version;
 		metatable = base->metatable;
-		metatable_version = metatable ? metatable->layout_version : 0;
+		metatable_version = metatable ? metatable->semantic_version : 0;
+	} else if (base->metatable) {
+		const LuaValue& index = base->get_metamethod(LuaObject::Metamethod::Index);
+		if (index.index() == INDEX_OBJECT) {
+			auto* target = index.get<LuaObject*>();
+			LuaValue* inherited = target->find_prop(key);
+			if (inherited && !inherited->is_nil()) {
+				object = base;
+				value = inherited;
+				value_owner = target;
+				value_owner_version = target->layout_version;
+				object_version = base->layout_version;
+				metatable = base->metatable;
+				metatable_version = metatable->semantic_version;
+			}
+		}
 	}
 	return result;
+}
+
+LuaValue LuaMemberCache::get(const LuaValue& base) {
+	if (base.index() == INDEX_OBJECT) return get(base.get<LuaObject*>());
+	return lua_get_member(base, key);
+}
+
+void LuaMemberCache::set_slow(LuaObject* base, const LuaValue& new_value) {
+	object = nullptr;
+	value = nullptr;
+	value_owner = nullptr;
+	if (!base) return;
+	base->set_item(key, new_value);
+	LuaValue* own = base->find_prop(key);
+	if (own && !own->is_nil()) {
+		object = base;
+		value = own;
+		value_owner = base;
+		value_owner_version = base->layout_version;
+		object_version = base->layout_version;
+		metatable = base->metatable;
+		metatable_version = metatable ? metatable->semantic_version : 0;
+	}
+}
+
+LuaValue LuaAccessCache::get_slow(LuaObject* base, const LuaValue& lookup_key) {
+	initialized = false;
+	object = nullptr;
+	value = nullptr;
+	if (!base) return LuaValue();
+	LuaValue result = base->get_item(lookup_key);
+	LuaValue* own = base->find_prop(lookup_key);
+	if (own && !own->is_nil()) {
+		key = LuaObject::intern_key(lookup_key);
+		object = base;
+		value = own;
+		object_version = base->layout_version;
+		initialized = true;
+	}
+	return result;
+}
+
+void LuaAccessCache::set_slow(LuaObject* base, const LuaValue& lookup_key, const LuaValue& new_value) {
+	initialized = false;
+	object = nullptr;
+	value = nullptr;
+	if (!base) return;
+	base->set_item(lookup_key, new_value);
+	LuaValue* own = base->find_prop(lookup_key);
+	if (own && !own->is_nil()) {
+		key = LuaObject::intern_key(lookup_key);
+		object = base;
+		value = own;
+		object_version = base->layout_version;
+		initialized = true;
+	}
 }
 
 LuaValue LuaObject::get_item_internal(const LuaValue& key, int depth) {
@@ -248,11 +345,10 @@ LuaValue LuaObject::get_item_internal(const LuaValue& key, int depth) {
 			return next_obj->get_item_internal(key, depth + 1);
 		}
 		case INDEX_FUNCTION: {
-			auto* func = idx_meta->get<LuaCallable*>();
-			LuaValue args[] = {this, key};
-			LuaValueVector results;
-			func->call(args, 2, results);
-			return results.empty() ? LuaValue() : std::move(results[0]);
+			return lua_call2(*idx_meta, LuaValue(this), key);
+		}
+		case INDEX_CFUNCTION: {
+			return lua_call2(*idx_meta, LuaValue(this), key);
 		}
 		default:
 			break;
@@ -262,7 +358,6 @@ LuaValue LuaObject::get_item_internal(const LuaValue& key, int depth) {
 }
 
 void LuaObject::set_item(const LuaValue& key, const LuaValue& value) {
-	++layout_version;
 	long long idx = -1;
 	bool is_int = false;
 
@@ -281,16 +376,19 @@ void LuaObject::set_item(const LuaValue& key, const LuaValue& value) {
 	// 1. Array Part
 	if (is_int && idx >= 1) {
 		if (idx <= (long long)array_part.size()) {
+			const size_t old_size = array_part.size();
 			array_part[idx - 1] = value;
 			if (idx == (long long)array_part.size() && value.index() == INDEX_NIL) {
 				while (!array_part.empty() && array_part.back().index() == INDEX_NIL)
 					array_part.pop_back();
 			}
+			if (array_part.size() == old_size) note_value_mutation(); else note_structural_mutation();
 			return;
 		}
 		else if (value.index() != INDEX_NIL && idx < (long long)array_part.size() + 100) {
 			array_part.resize(idx, LuaValue());
 			array_part[idx - 1] = value;
+			note_structural_mutation();
 			return;
 		}
 	}
@@ -309,11 +407,11 @@ void LuaObject::set_item(const LuaValue& key, const LuaValue& value) {
 				return;
 			}
 			case INDEX_FUNCTION: {
-				auto* func = next_meta->get<LuaCallable*>();
-				LuaValue args[] = {this, key, value};
-				LuaValueVector results;
-				results.clear();
-				func->call(args, 3, results);
+				lua_call3_discard(*next_meta, LuaValue(this), key, value);
+				return;
+			}
+			case INDEX_CFUNCTION: {
+				lua_call3_discard(*next_meta, LuaValue(this), key, value);
 				return;
 			}
 			default:
@@ -326,7 +424,6 @@ void LuaObject::set_item(const LuaValue& key, const LuaValue& value) {
 }
 
 void LuaObject::set_item(std::string_view key, const LuaValue& value) {
-	++layout_version;
 	// Simplified set_item
 	bool key_exists = find_prop(key) != nullptr;
 
@@ -340,12 +437,11 @@ void LuaObject::set_item(std::string_view key, const LuaValue& value) {
 				return;
 			}
 			case INDEX_FUNCTION: {
-				auto* func = next_meta->get<LuaCallable*>();
-				LuaValue key_val = key; 
-				LuaValue args[] = {this, key_val, value};
-				LuaValueVector results;
-				results.clear();
-				func->call(args, 3, results);
+				lua_call3_discard(*next_meta, LuaValue(this), LuaValue(key), value);
+				return;
+			}
+			case INDEX_CFUNCTION: {
+				lua_call3_discard(*next_meta, LuaValue(this), LuaValue(key), value);
 				return;
 			}
 			default:
@@ -358,19 +454,21 @@ void LuaObject::set_item(std::string_view key, const LuaValue& value) {
 }
 
 void LuaObject::set_item(long long idx, const LuaValue& value) {
-	++layout_version;
 	// Simplified set_item
 	if (idx >= 1) {
 		if (idx <= (long long)array_part.size()) {
+			const size_t old_size = array_part.size();
 			array_part[idx - 1] = value;
 			if (idx == (long long)array_part.size() && value.index() == INDEX_NIL) {
 				while (!array_part.empty() && array_part.back().index() == INDEX_NIL)
 					array_part.pop_back();
 			}
+			if (array_part.size() == old_size) note_value_mutation(); else note_structural_mutation();
 			return;
 		} else if (value.index() != INDEX_NIL && idx < (long long)array_part.size() + 100) {
 			if (idx > (long long)array_part.size()) array_part.resize((size_t)idx, LuaValue());
 			array_part[idx - 1] = value;
+			note_structural_mutation();
 			return;
 		}
 	}
@@ -388,7 +486,7 @@ void LuaObject::set_item(long long idx, const LuaValue& value) {
 	}
 
 	if (!found && metatable) {
-		LuaValue ni_meta = metatable->get_prop("__newindex");
+		const LuaValue& ni_meta = get_metamethod(Metamethod::NewIndex);
 		switch (ni_meta.index()) {
 			case INDEX_OBJECT: {
 				auto* obj = ni_meta.get<LuaObject*>();
@@ -396,11 +494,11 @@ void LuaObject::set_item(long long idx, const LuaValue& value) {
 				return;
 			}
 			case INDEX_FUNCTION: {
-				auto* func = ni_meta.get<LuaCallable*>();
-				LuaValue args[] = {this, key, value};
-				LuaValueVector results;
-				results.clear();
-				func->call(args, 3, results);
+				lua_call3_discard(ni_meta, LuaValue(this), key, value);
+				return;
+			}
+			case INDEX_CFUNCTION: {
+				lua_call3_discard(ni_meta, LuaValue(this), key, value);
 				return;
 			}
 			default:
@@ -410,17 +508,21 @@ void LuaObject::set_item(long long idx, const LuaValue& value) {
 
 	if (properties) {
 		if (value.index() == INDEX_NIL) {
-			properties->erase(key);
+			if (properties->erase(key)) note_structural_mutation();
 		} else {
-			(*properties)[key] = value;
+			auto it = properties->find(key);
+			if (it != properties->end()) { it->second = value; note_value_mutation(); }
+			else { properties->emplace(key, value); note_structural_mutation(); }
 		}
 	} else {
 		for (auto it = small_props.begin(); it != small_props.end(); ++it) {
 			if (it->first.index() == INDEX_INTEGER && it->first.get<long long>() == idx) {
 				if (value.index() == INDEX_NIL) {
 					small_props.erase(it);
+					note_structural_mutation();
 				} else {
 					it->second = value;
+					note_value_mutation();
 				}
 				return;
 			}
@@ -434,6 +536,7 @@ void LuaObject::set_item(long long idx, const LuaValue& value) {
 			} else {
 				small_props.push_back({key, value});
 			}
+			note_structural_mutation();
 		}
 	}
 }
@@ -532,9 +635,11 @@ void LuaObject::set_prop(const LuaValue& key, const LuaValue& value) {
 
 	if (properties) {
 		if (value.index() == INDEX_NIL) {
-			properties->erase(interned_key);
+			if (properties->erase(interned_key)) note_structural_mutation();
 		} else {
-			(*properties)[interned_key] = value;
+			auto it = properties->find(interned_key);
+			if (it != properties->end()) { it->second = value; note_value_mutation(); }
+			else { properties->emplace(interned_key, value); note_structural_mutation(); }
 		}
 		return;
 	}
@@ -543,8 +648,10 @@ void LuaObject::set_prop(const LuaValue& key, const LuaValue& value) {
 		if (it->first.raw_data() == target_raw) {
 			if (value.index() == INDEX_NIL) {
 				small_props.erase(it);
+				note_structural_mutation();
 			} else {
 				it->second = value;
+				note_value_mutation();
 			}
 			return;
 		}
@@ -561,6 +668,7 @@ void LuaObject::set_prop(const LuaValue& key, const LuaValue& value) {
 		} else {
 			small_props.push_back({interned_key, value});
 		}
+		note_structural_mutation();
 	}
 }
 
@@ -571,11 +679,11 @@ void LuaObject::set_prop(std::string_view key, const LuaValue& value) {
 
 	if (properties) {
 		if (value.index() == INDEX_NIL) {
-			properties->erase(key_val);
+			if (properties->erase(key_val)) note_structural_mutation();
 		} else {
 			auto it = properties->find(std::string_view(*pooled_ptr));
-			if (it != properties->end()) it->second = value;
-			else properties->emplace(key_val, value);
+			if (it != properties->end()) { it->second = value; note_value_mutation(); }
+			else { properties->emplace(key_val, value); note_structural_mutation(); }
 		}
 		return;
 	}
@@ -584,8 +692,10 @@ void LuaObject::set_prop(std::string_view key, const LuaValue& value) {
 		if (it->first.raw_data() == target_raw) {
 			if (value.index() == INDEX_NIL) {
 				small_props.erase(it);
+				note_structural_mutation();
 			} else {
 				it->second = value;
+				note_value_mutation();
 			}
 			return;
 		}
@@ -600,6 +710,7 @@ void LuaObject::set_prop(std::string_view key, const LuaValue& value) {
 		} else {
 			small_props.push_back({key_val, value});
 		}
+		note_structural_mutation();
 	}
 }
 
@@ -608,15 +719,15 @@ void LuaObject::set_item(const LuaValue& key, const LuaValueVector& value) {
 }
 
 void LuaObject::table_insert(const LuaValue& value) {
-	
 	array_part.push_back(value);
+	note_structural_mutation();
 }
 
 void LuaObject::table_insert(long long pos, const LuaValue& value) {
 	long long current_size = static_cast<long long>(array_part.size());
 	if (pos >= 1 && pos <= current_size + 1) {
-		
 		array_part.insert(array_part.begin() + (pos - 1), value);
+		note_structural_mutation();
 	}
 }
 
@@ -737,27 +848,18 @@ bool lua_less_than(const LuaValue& a, const LuaValue& b) {
 	}
 
 	// 3. Metamethod __lt
-	LuaValueVector res;
-	res.reserve(1);
-
 	if (a.index() == INDEX_OBJECT) {
 		auto t = a.get<LuaObject*>();
-		if (t->metatable) {
-			auto lt = t->metatable->get_item("__lt");
-			if (lt.index() != INDEX_NIL) {
-				call_lua_value(lt, res, a, b);
-				return !res.empty() && is_lua_truthy(res[0]);
-			}
+		const LuaValue& lt = t->get_metamethod(LuaObject::Metamethod::Lt);
+		if (lt.index() != INDEX_NIL) {
+			return is_lua_truthy(lua_call2(lt, a, b));
 		}
 	}
 	if (b.index() == INDEX_OBJECT) {
 		auto t = b.get<LuaObject*>();
-		if (t->metatable) {
-			auto lt = t->metatable->get_item("__lt");
-			if (lt.index() != INDEX_NIL) {
-				call_lua_value(lt, res, a, b);
-				return !res.empty() && is_lua_truthy(res[0]);
-			}
+		const LuaValue& lt = t->get_metamethod(LuaObject::Metamethod::Lt);
+		if (lt.index() != INDEX_NIL) {
+			return is_lua_truthy(lua_call2(lt, a, b));
 		}
 	}
 
@@ -794,28 +896,19 @@ bool lua_less_equals(const LuaValue& a, const LuaValue& b) {
 	}
 
 	// 3. Metamethod __le
-	LuaValueVector res;
-	res.reserve(1);
-
 	if (a.index() == INDEX_OBJECT || b.index() == INDEX_OBJECT) {
 		if (a.index() == INDEX_OBJECT) {
 			auto t = a.get<LuaObject*>();
-			if (t->metatable) {
-				auto le = t->metatable->get_item("__le");
-				if (le.index() != INDEX_NIL) {
-					call_lua_value(le, res, a, b);
-					return !res.empty() && is_lua_truthy(res[0]);
-				}
+			const LuaValue& le = t->get_metamethod(LuaObject::Metamethod::Le);
+			if (le.index() != INDEX_NIL) {
+				return is_lua_truthy(lua_call2(le, a, b));
 			}
 		}
 		if (b.index() == INDEX_OBJECT) {
 			auto t = b.get<LuaObject*>();
-			if (t->metatable) {
-				auto le = t->metatable->get_item("__le");
-				if (le.index() != INDEX_NIL) {
-					call_lua_value(le, res, a, b);
-					return !res.empty() && is_lua_truthy(res[0]);
-				}
+			const LuaValue& le = t->get_metamethod(LuaObject::Metamethod::Le);
+			if (le.index() != INDEX_NIL) {
+				return is_lua_truthy(lua_call2(le, a, b));
 			}
 		}
 		// Fallback to __lt: a <= b  <==> not (b < a)
@@ -833,24 +926,16 @@ bool lua_greater_equals(const LuaValue& a, const LuaValue& b) { return lua_less_
 LuaValue lua_concat(const LuaValue& a, const LuaValue& b) {
 	if (a.index() == INDEX_OBJECT) {
 		auto* obj_a = a.get<LuaObject*>();
-		if (obj_a->metatable) {
-			auto concat = obj_a->metatable->get_item("__concat");
-			if (concat.index() != INDEX_NIL) {
-				LuaValueVector res;
-				call_lua_value(concat, res, a, b);
-				return res.empty() ? LuaValue() : res[0];
-			}
+		const LuaValue& concat = obj_a->get_metamethod(LuaObject::Metamethod::Concat);
+		if (concat.index() != INDEX_NIL) {
+			return lua_call2(concat, a, b);
 		}
 	}
 	if (b.index() == INDEX_OBJECT) {
 		auto* obj_b = b.get<LuaObject*>();
-		if (obj_b->metatable) {
-			auto concat = obj_b->metatable->get_item("__concat");
-			if (concat.index() != INDEX_NIL) {
-				LuaValueVector res;
-				call_lua_value(concat, res, a, b);
-				return res.empty() ? LuaValue() : res[0];
-			}
+		const LuaValue& concat = obj_b->get_metamethod(LuaObject::Metamethod::Concat);
+		if (concat.index() != INDEX_NIL) {
+			return lua_call2(concat, a, b);
 		}
 	}
 	
@@ -978,14 +1063,18 @@ void lua_rawset(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 
 	if (is_int && idx >= 1) {
 		if (idx <= (long long)table->array_part.size()) {
+			const size_t old_size = table->array_part.size();
 			table->array_part[idx - 1] = value;
 			while (!table->array_part.empty() && table->array_part.back().index() == INDEX_NIL)
 				table->array_part.pop_back();
+			if (table->array_part.size() == old_size) table->note_value_mutation();
+			else table->note_structural_mutation();
 			out.assign({args[0]});
 			return;
 		} else if (value.index() != INDEX_NIL && idx < 1000000) {
 			table->array_part.resize(idx, LuaValue());
 			table->array_part[idx - 1] = value;
+			table->note_structural_mutation();
 			out.assign({args[0]});
 			return;
 		}
@@ -1144,6 +1233,7 @@ void lua_next(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 		table->properties = std::make_unique<LuaObject::PropMap>();
 		for (auto& p : table->small_props) (*table->properties)[p.first] = p.second;
 		table->small_props.clear();
+		table->note_structural_mutation();
 	}
 
 	auto it = table->properties->begin();
@@ -1306,6 +1396,26 @@ LuaValue LuaCallable::call2(const LuaValue& a1, const LuaValue& a2) {
 LuaValue LuaCallable::call3(const LuaValue& a1, const LuaValue& a2, const LuaValue& a3) {
 	LuaRetBufGuard guard;
 	return call3(guard.buf, a1, a2, a3);
+}
+
+void LuaCallable::call0_discard() {
+	LuaRetBufGuard guard;
+	(void)call0(guard.buf);
+}
+
+void LuaCallable::call1_discard(const LuaValue& a1) {
+	LuaRetBufGuard guard;
+	(void)call1(guard.buf, a1);
+}
+
+void LuaCallable::call2_discard(const LuaValue& a1, const LuaValue& a2) {
+	LuaRetBufGuard guard;
+	(void)call2(guard.buf, a1, a2);
+}
+
+void LuaCallable::call3_discard(const LuaValue& a1, const LuaValue& a2, const LuaValue& a3) {
+	LuaRetBufGuard guard;
+	(void)call3(guard.buf, a1, a2, a3);
 }
 
 void lua_xpcall(const LuaValue* args, size_t n_args, LuaValueVector& out) {
