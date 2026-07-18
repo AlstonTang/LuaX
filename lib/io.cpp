@@ -553,18 +553,19 @@ void io_lines(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 					lines_func->call(l_args, 1, iter_res);
 
 					if (!iter_res.empty() && iter_res[0].index() == INDEX_FUNCTION) {
-						auto original_iter = iter_res[0].get<LuaCallable*>();
+						LuaValue original_iter = iter_res[0];
+						LuaValue owned_file = open_res[0];
 
 						// Wrap the iterator to close the file on nil
 						auto iter_wrapper = make_lua_callable(
-							[original_iter, file_obj](const LuaValue* w_args, size_t w_n_args,
+							[original_iter, owned_file](const LuaValue* w_args, size_t w_n_args,
 													  LuaValueVector& w_out) {
 								// Call original iterator
-								original_iter->call(w_args, w_n_args, w_out);
+								original_iter.get<LuaCallable*>()->call(w_args, w_n_args, w_out);
 
 								// If returns nil, close the file
 								if (w_out.empty() || w_out[0].index() == INDEX_NIL) {
-									if (auto f = dynamic_cast<LuaFile*>(file_obj)) {
+									if (auto f = dynamic_cast<LuaFile*>(owned_file.get<LuaObject*>())) {
 										LuaValueVector ignored_out;
 										f->close(nullptr, 0, ignored_out);
 									}

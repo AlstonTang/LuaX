@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "recorded_date": "2026-07-18",
+  "platform": "Linux x86-64, GCC 13.3.0, Lua 5.4.6",
+  "allowed_geomean_regression": 0.05,
+  "groups": {
+    "calls": {"count": 1000000, "seed": 101, "median_seconds": 0.05150},
+    "tables": {"count": 1000000, "seed": 101, "median_seconds": 0.02831},
+    "methods": {"count": 1000000, "seed": 101, "median_seconds": 0.02506},
+    "metatables": {"count": 2000000, "seed": 101, "median_seconds": 0.07919},
+    "mixed": {"count": 1000000, "seed": 101, "median_seconds": 0.16919},
+    "yield_round_trip": {"count": 10000, "seed": 101, "median_seconds": 0.0659}
+  },
+  "generated_self_transpiler_bytes": 1042716,
+  "clean_build_seconds": 22.13
+}

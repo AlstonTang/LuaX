@@ -20,6 +20,8 @@ local no_format = false
 local optimization_level = "3"
 local enable_lto = false
 local native_arch = false
+local enable_alloc_stats = false
+local enable_sanitizers = false
 
 -- Argument Parsing
 local function print_usage()
@@ -36,6 +38,8 @@ Options:
   -O, --opt-level <0|2|3> C++ optimization level (default: 3).
       --lto              Enable link-time optimization.
       --native           Enable architecture-specific tuning (-march=native).
+      --alloc-stats      Compile opt-in LUAX_ALLOC_STATS allocation telemetry.
+      --sanitize         Compile and link with AddressSanitizer and UBSan.
   -h, --help             Show this help message.
 ]], cmd))
 	os.exit(0)
@@ -67,6 +71,10 @@ while i <= #arg do
 		enable_lto = true
 	elseif a == "--native" then
 		native_arch = true
+	elseif a == "--alloc-stats" then
+		enable_alloc_stats = true
+	elseif a == "--sanitize" then
+		enable_sanitizers = true
 	elseif a == "-h" or a == "--help" then
 		print_usage()
 	elseif not input_lua_file then
@@ -212,17 +220,22 @@ local function generate_cmake(output_path, generated_basenames)
 	local compile_opts = "-O" .. optimization_level
 	if native_arch then compile_opts = compile_opts .. " -march=native" end
 	if enable_lto then compile_opts = compile_opts .. " -flto" end
+	if enable_sanitizers then
+		compile_opts = compile_opts .. " -fsanitize=address,undefined -fno-omit-frame-pointer"
+	end
 
 	local cmake_content = {
-		"cmake_minimum_required(VERSION 3.10)",
+		"cmake_minimum_required(VERSION 3.16)",
 		"project(LuaX_Generated_Project LANGUAGES CXX)",
 		"set(CMAKE_CXX_STANDARD 20)",
 		"add_compile_options(" .. compile_opts .. ")",
+		enable_alloc_stats and "add_compile_definitions(LUAX_ALLOC_STATS=1)" or "",
 		"include_directories(\"" .. luax_root .. "include\")",
 		"set(LIB_SOURCES " .. table.concat(lib_srcs, "\n    ") .. ")",
 		"set(GEN_SOURCES " .. table.concat(gen_srcs, "\n    ") .. ")",
 		"add_executable(" .. target_name .. " ${LIB_SOURCES} ${GEN_SOURCES})",
 		enable_lto and ("set_property(TARGET " .. target_name .. " PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)") or "",
+		enable_sanitizers and ("target_link_options(" .. target_name .. " PRIVATE -fsanitize=address,undefined)") or "",
 		"target_link_libraries(" .. target_name .. " stdc++fs)",
 		"set_target_properties(" .. target_name .. " PROPERTIES RUNTIME_OUTPUT_DIRECTORY \"" .. target_dir .. "\")"
 	}

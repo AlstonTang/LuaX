@@ -39,6 +39,15 @@ public:
 
 	LuaCoroutine(LuaCallable* f);
 	~LuaCoroutine();
+	void* operator new(std::size_t size) {
+		void* result = LuaObjectPool::allocate(size);
+		luax_alloc_stats::record_object_allocate(LuaAllocObjectType::Coroutine, size);
+		return result;
+	}
+	void operator delete(void* ptr, std::size_t size) noexcept {
+		luax_alloc_stats::record_object_deallocate(LuaAllocObjectType::Coroutine);
+		LuaObjectPool::deallocate(ptr, size);
+	}
 
 	void run();
 	void resume(const LuaValue* args, size_t n_args, LuaValueVector& out);

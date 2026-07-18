@@ -1,0 +1,62 @@
+# LuaX modernization benchmarks
+
+This directory contains the versioned performance baseline used by the runtime
+modernization work packages. The baseline values were recorded on the platform
+documented in `runtime_baseline.json`; compare commits on the same machine, power
+profile, compiler, and build settings.
+
+The benchmark driver covers fixed/dynamic calls, tables, methods, metatables,
+mixed runtime work, coroutine creation, resume/yield round trips, nested
+coroutines, closures, multi-result calls, allocation-heavy work, maximum RSS,
+generated source size, and build time. Every timed workload emits and verifies an
+observable checksum. Seven measured runs and one warm-up are used by default.
+
+```sh
+python3 tooling/runtime_benchmarks.py --luax ./build/luax
+python3 tooling/runtime_benchmarks.py --luax ./build/luax --check
+python3 tooling/runtime_benchmarks.py --luax ./build/luax --quick --runs 1 --warmups 0
+```
+
+`--check` fails when the geometric mean of comparable runtime groups is more
+than 5% slower than `runtime_baseline.json`. Quick runs deliberately cannot be
+used as a regression gate because their loop counts differ from the baseline.
+
+The recorded pre-state-machine 10,000-yield LuaX baseline is 0.0659 seconds.
+Package 3 must reduce this to at most 0.00659 seconds and create 500 suspended
+coroutines without creating worker threads.
+
+## Correctness and toolchain gates
+
+Run these gates before recording new baseline values:
+
+```sh
+./clean_compile_self.sh
+python3 tooling/run_test_suite.py --luax ./build/luax
+python3 tooling/check_determinism.py --luax ./build/luax
+python3 tooling/check_lua54_differential.py --luax ./build/luax
+python3 tooling/check_lua54_differential.py --luax ./build/luax --sanitize
+python3 tooling/check_lua54_differential.py --luax ./build/luax --alloc-stats
+```
+
+The suite gate compiles every `tests/test_*.lua` program in isolation. It
+explicitly skips `test_parallel.lua` because its non-Lua-5.4
+`coroutine.create_parallel` and `coroutine.await` extension calls were removed
+for core stability. The fixture is retained for a later compatibility package;
+use `--include-unsupported` to demonstrate the current known failure.
+
+`--sanitize` passes `-fsanitize=address,undefined` and
+`-fno-omit-frame-pointer` through the generated CMake project. Leak detection is
+disabled for this gate because the current runtime intentionally has
+process-lifetime library globals; ASan memory diagnostics and all UBSan
+diagnostics remain fatal.
+
+`--alloc-stats` defines `LUAX_ALLOC_STATS=1`. At clean process exit the runtime
+writes counters to standard error for tables, strings, callables, coroutines,
+each pool size class, and the oversized allocator fallback. Each record includes
+allocation, deallocation, current-live, peak-live, and requested-byte counts.
+Normal builds compile the counter calls to inline no-ops.
+
+The Lua 5.4 differential fixture covers direct and aliased yields, resume values,
+nested coroutines, metamethod yields, normalized errors, dead-coroutine behavior,
+and wrapping. Output is whitespace-normalized before comparison so the gate
+checks semantics rather than `print` separators.

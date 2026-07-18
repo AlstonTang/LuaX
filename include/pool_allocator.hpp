@@ -5,6 +5,7 @@
 #include <new>
 #include <type_traits>
 #include <array>
+#include "alloc_stats.hpp"
 
 #if defined(__GNUC__) || defined(__clang__)
 	#define LUA_POOL_LIKELY(x)   __builtin_expect(!!(x), 1)
@@ -24,10 +25,15 @@ public:
 	[[nodiscard]] static void* allocate(std::size_t n) {
 		// Fallback to global new if TLS is dead or size is too large
 		if (LUA_POOL_UNLIKELY(is_destroyed() || n > BUCKET_SIZES[BUCKET_COUNT - 1])) {
-			return ::operator new(n);
+			void* result = ::operator new(n);
+			const std::size_t stats_index = n > BUCKET_SIZES[BUCKET_COUNT - 1]
+				? BUCKET_COUNT : get_bucket_index(n);
+			luax_alloc_stats::record_size_allocate(stats_index, n);
+			return result;
 		}
 
 		const std::size_t index = get_bucket_index(n);
+		luax_alloc_stats::record_size_allocate(index, n);
 		auto& pool = get_thread_pool();
 		
 		if (pool.buckets[index] != nullptr) {
@@ -45,11 +51,15 @@ public:
 
 		// If TLS is destroyed, we cannot access the buckets; return to OS
 		if (LUA_POOL_UNLIKELY(is_destroyed() || n > BUCKET_SIZES[BUCKET_COUNT - 1])) {
+			const std::size_t stats_index = n > BUCKET_SIZES[BUCKET_COUNT - 1]
+				? BUCKET_COUNT : get_bucket_index(n);
+			luax_alloc_stats::record_size_deallocate(stats_index);
 			::operator delete(p);
 			return;
 		}
 
 		const std::size_t index = get_bucket_index(n);
+		luax_alloc_stats::record_size_deallocate(index);
 		auto& pool = get_thread_pool();
 
 		// Intrusive linked list: Store the 'next' pointer in the freed memory itself

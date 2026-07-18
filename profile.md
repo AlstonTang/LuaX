@@ -318,3 +318,19 @@ Rejected experiment:
   source to 1,338,839 bytes and exceeded the 3% self-transpilation regression
   allowance. Deterministic cache arrays retained the runtime wins and removed
   both regressions.
+
+# Runtime modernization baseline (2026-07-18)
+
+The machine-readable baseline and reproduction commands now live in
+`benchmarks/runtime_baseline.json` and `benchmarks/README.md`. The current
+thread-backed coroutine takes approximately 0.0659 seconds for 10,000
+resume/yield round trips. Calls, tables, methods, metatables, and mixed-workload
+medians are the same values recorded in the generated-runtime-fast-path table
+above. Modernization packages use a maximum 5% geometric-mean runtime regression
+gate.
+
+Package 1 also establishes compile-time `LUAX_ALLOC_STATS` telemetry, generated
+ASan/UBSan builds, deterministic native/Lua 5.4 generation comparison, and a Lua
+5.4 differential coroutine fixture. These are instrumentation and acceptance
+gates; the state-machine coroutine, cycle collector, C-module ABI, and slab
+allocator remain separate later packages.

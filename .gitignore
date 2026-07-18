@@ -20,6 +20,10 @@ test*
 !tests/test_call_abi.lua
 !tests/test_runtime_fastpaths.lua
 !tests/benchmark_runtime.lua
+!tests/benchmark_modernization.lua
+!tests/differential_lua54.lua
+!benchmarks/
+!benchmarks/**
 
 # CMake artifacts
 CMakeCache.txt

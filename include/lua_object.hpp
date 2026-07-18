@@ -34,9 +34,12 @@ struct LuaString : public LuaRefCounted {
     LuaString(std::string_view s) : str(s) {}
 
     void* operator new(std::size_t size) {
-        return LuaObjectPool::allocate(size);
+		void* result = LuaObjectPool::allocate(size);
+		luax_alloc_stats::record_object_allocate(LuaAllocObjectType::String, size);
+		return result;
     }
     void operator delete(void* ptr, std::size_t size) noexcept {
+		luax_alloc_stats::record_object_deallocate(LuaAllocObjectType::String);
         LuaObjectPool::deallocate(ptr, size);
     }
 };
@@ -44,6 +47,15 @@ struct LuaString : public LuaRefCounted {
 // Virtual Base Class for all callable entities (Functions, Closures, C++ built-ins)
 struct LuaCallable : public LuaRefCounted {
 	virtual ~LuaCallable() = default;
+	void* operator new(std::size_t size) {
+		void* result = LuaObjectPool::allocate(size);
+		luax_alloc_stats::record_object_allocate(LuaAllocObjectType::Callable, size);
+		return result;
+	}
+	void operator delete(void* ptr, std::size_t size) noexcept {
+		luax_alloc_stats::record_object_deallocate(LuaAllocObjectType::Callable);
+		LuaObjectPool::deallocate(ptr, size);
+	}
 	
 	// Core signature for variadic/multi-return calls
 	virtual void call(const LuaValue* args, size_t n_args, LuaValueVector& out_result) = 0;
@@ -133,9 +145,12 @@ class LuaObject : public LuaRefCounted {
 public:
 	LuaObject();
     void* operator new(std::size_t size) {
-        return LuaObjectPool::allocate(size);
+		void* result = LuaObjectPool::allocate(size);
+		luax_alloc_stats::record_object_allocate(LuaAllocObjectType::Table, size);
+		return result;
     }
     void operator delete(void* ptr, std::size_t size) noexcept {
+		luax_alloc_stats::record_object_deallocate(LuaAllocObjectType::Table);
         LuaObjectPool::deallocate(ptr, size);
     }
 
