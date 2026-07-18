@@ -195,3 +195,48 @@ Writing transpiled output for src/luax.lua at 0.194738...
 Done writing and done transpiling src/luax.lua at 0.194843...
 Transpilation complete. C++ files located in: build_native
 ```
+
+# Deterministic transpilation optimization results (2026-07-17)
+
+Environment:
+
+- Linux 7.0.0-28-generic x86_64
+- GCC 13.3.0
+- Lua 5.4.6
+- Fresh `/tmp` build directory for every measured run
+- Ten runs per mode; values below are wall-clock medians from `/usr/bin/time`
+
+Commands (with a different fresh directory for each run):
+
+```sh
+lua5.4 src/luax.lua -t src/luax.lua -b /tmp/luax-bench -o /tmp/luax-bench/luax
+lua5.4 src/luax.lua -r -t src/luax.lua -b /tmp/luax-bench -o /tmp/luax-bench/luax
+./build/luax -t src/luax.lua -b /tmp/luax-bench -o /tmp/luax-bench/luax
+./build/luax -r -t src/luax.lua -b /tmp/luax-bench -o /tmp/luax-bench/luax
+```
+
+| Mode | Previous baseline | New median | Result |
+| --- | ---: | ---: | ---: |
+| Lua 5.4, formatted | approximately 0.21 s | 0.16 s | approximately 24% faster |
+| Lua 5.4, raw | 0.11-0.12 s | 0.11 s | stable |
+| Native, formatted | 0.195 s | 0.15 s | approximately 23% faster |
+| Native, raw | 0.11-0.12 s | 0.115 s | stable |
+
+The formatted self-transpilation target was exceeded in both execution modes. Raw
+transpilation did not achieve a repeatable 5% improvement, so no raw-speed claim is
+made. No measured mode regressed by more than 3% relative to the stated baseline.
+
+Generated self-transpiler source size:
+
+- Formatted `.cpp` and `.hpp`: 1,046,660 bytes
+- Raw `.cpp` and `.hpp`: 961,130 bytes
+
+Determinism and verification:
+
+- Lua 5.4 and native self-transpilation produced byte-identical generated `.cpp`
+  and `.hpp` files.
+- Re-generating `CMakeLists.txt` with Lua 5.4 and native execution in the same build
+  directory produced byte-identical output.
+- `clean_compile_self.sh` completed, the native self-transpilation compiled, and
+  `tests/main.lua`, `tests/test_patterns.lua`, and `tests/test_call_abi.lua` passed
+  after native transpilation.

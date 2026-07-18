@@ -278,7 +278,7 @@ end
 
 function TranslatorContext:add_statement(stmt)
 	local current_list = self.stmt_stack[#self.stmt_stack]
-	table.insert(current_list, stmt)
+	current_list[#current_list + 1] = stmt
 end
 
 function TranslatorContext:capture_start()
@@ -1034,6 +1034,11 @@ end
 local StringMethodHandlers = {}
 
 local function handle_string_method(method_name, ctx, node, base_node, depth, opts)
+	-- The direct runtime helpers intentionally cover only the common signatures.
+	-- Keep optional arguments on the generic ABI so match/find init positions,
+	-- find's plain flag, gsub's limit, and their Lua semantics are preserved.
+	if (method_name == "match" or method_name == "find") and node[5][4] then return nil end
+	if method_name == "gsub" and node[5][5] then return nil end
 	ctx:capture_start() 
 	local base_code = translate_node(ctx, base_node, depth + 1)
 	local pattern_code = translate_node(ctx, node[5][3], depth + 1)
@@ -1166,7 +1171,7 @@ register_handler("call_expression", function(ctx, node, depth, opts)
 	
 	-- Direct callable path: call the auto lambda directly without virtual dispatch
 	if is_direct_callable then
-		if not opts.multiret and not is_vector and num_args <= 3 and direct_callable_info.has_specialized then
+		if not opts.multiret and not is_vector and num_args == direct_callable_info.arity and direct_callable_info.has_specialized then
 			-- Use the specialized lambda for single-return, small arity calls
 			local call_expr = direct_callable_info.specialized_name .. "(" .. args_code .. ")"
 			local result_type = direct_callable_info.native_signature and direct_callable_info.native_signature.return_type or "LuaValue"
@@ -1207,9 +1212,9 @@ register_handler("call_expression", function(ctx, node, depth, opts)
 	if not opts.multiret and not is_vector and num_args <= 3 then
 		local call_expr
 		if is_known_local then
-			call_expr = "get_callable(" .. translated_func_access .. ")->call" .. num_args .. "(" .. ctx:use_ret_buf() .. (args_code ~= "" and (", " .. args_code) or "") .. ")"
+			call_expr = "get_callable(" .. translated_func_access .. ")->call" .. num_args .. "(" .. args_code .. ")"
 		else
-			call_expr = "lua_call" .. num_args .. "(" .. translated_func_access .. ", " .. ctx:use_ret_buf() .. (args_code ~= "" and (", " .. args_code) or "") .. ")"
+			call_expr = "lua_call" .. num_args .. "(" .. translated_func_access .. (args_code ~= "" and (", " .. args_code) or "") .. ")"
 		end
 		
 		if opts.no_temp then
@@ -1393,9 +1398,9 @@ register_handler("method_call_expression", function(ctx, node, depth, opts)
 	if not opts.multiret and not is_vector and num_args <= 3 then
 		local call_expr
 		if is_known_local_base then
-			call_expr = "get_callable(lua_get_member(" .. base_code .. ", " .. method_cache_var .. "))->call" .. num_args .. "(" .. ctx:use_ret_buf() .. (args_code ~= "" and (", " .. args_code) or "") .. ")"
+			call_expr = "get_callable(lua_get_member(" .. base_code .. ", " .. method_cache_var .. "))->call" .. num_args .. "(" .. args_code .. ")"
 		else
-			call_expr = "lua_call" .. num_args .. "(lua_get_member(" .. base_code .. ", " .. method_cache_var .. "), " .. ctx:use_ret_buf() .. (args_code ~= "" and (", " .. args_code) or "") .. ")"
+			call_expr = "lua_call" .. num_args .. "(lua_get_member(" .. base_code .. ", " .. method_cache_var .. ")" .. (args_code ~= "" and (", " .. args_code) or "") .. ")"
 		end
 		
 		if opts.no_temp then
@@ -1818,7 +1823,7 @@ register_handler("function_declaration", function(ctx, node, depth)
 	if is_non_escaping then
 		local var_name = sanitize_cpp_identifier(func_name)
 		local spec_name = var_name .. "_spec_" .. ctx:get_unique_id()
-		local decl_info = { is_direct_callable = true, has_specialized = (spec_lambda ~= nil), specialized_name = spec_name, native_signature = native_signature }
+		local decl_info = { is_direct_callable = true, has_specialized = (spec_lambda ~= nil), specialized_name = spec_name, native_signature = native_signature, arity = arity }
 		ctx:declare_variable(func_name, decl_info)
 		
 		local prev_stmts = ctx:flush_statements()
@@ -2909,7 +2914,10 @@ function CppTranslator:translate_recursive(ast_root, file_name, for_header, curr
 	
 	local header = "#include <iostream>\n#include <vector>\n#include <string>\n#include <map>\n#include <memory>\n#include <variant>\n#include <functional>\n#include <cmath>\n#include <ctime>\n#include <cstdlib>\n#include <limits>\n#include \"lua_object.hpp\"\n\n"
 	
-	for module_name, _ in pairs(ctx.required_modules) do
+	local required_modules = {}
+	for module_name in pairs(ctx.required_modules) do required_modules[#required_modules + 1] = module_name end
+	table.sort(required_modules)
+	for _, module_name in ipairs(required_modules) do
 		local sanitized_module_name = module_name:gsub("%.", "_")
 		header = header .. "#include \"" .. sanitized_module_name .. ".hpp\"\n"
 	end
@@ -2941,14 +2949,20 @@ function CppTranslator:translate_recursive(ast_root, file_name, for_header, curr
 			local hpp_header = "#ifndef LUAX_" .. string.upper(file_name) .. "_HPP\n#define LUAX_" .. string.upper(file_name) .. "_HPP\n\n#include \"lua_object.hpp\"\n\n"
 			local hpp_load_function_declaration = "LuaValueVector load();\n"
 			local global_var_extern_declarations = ""
-			for var_name, _ in pairs(ctx.module_global_vars) do
+			local global_names = {}
+			for var_name in pairs(ctx.module_global_vars) do global_names[#global_names + 1] = var_name end
+			table.sort(global_names)
+			for _, var_name in ipairs(global_names) do
 				global_var_extern_declarations = global_var_extern_declarations .. "extern LuaValue " .. var_name .. ";\n"
 			end
 			return hpp_header .. global_var_extern_declarations .. namespace_start .. hpp_load_function_declaration .. namespace_end .. "#endif\n", ctx
 		else
 			local cpp_header = "#include \"" .. file_name .. ".hpp\"\n"
 			local global_var_definitions = ""
-			for var_name, _ in pairs(ctx.module_global_vars) do
+			local global_names = {}
+			for var_name in pairs(ctx.module_global_vars) do global_names[#global_names + 1] = var_name end
+			table.sort(global_names)
+			for _, var_name in ipairs(global_names) do
 				global_var_definitions = global_var_definitions .. "LuaValue " .. var_name .. ";\n"
 			end
 			
@@ -2985,7 +2999,10 @@ end
 function CppTranslator:generate_hpp_from_context(ctx, file_name, is_main_script)
 	local header = "#include <iostream>\n#include <vector>\n#include <string>\n#include <map>\n#include <memory>\n#include <variant>\n#include <functional>\n#include <cmath>\n#include <ctime>\n#include <cstdlib>\n#include <limits>\n#include \"lua_object.hpp\"\n\n"
 	
-	for module_name, _ in pairs(ctx.required_modules) do
+	local required_modules = {}
+	for module_name in pairs(ctx.required_modules) do required_modules[#required_modules + 1] = module_name end
+	table.sort(required_modules)
+	for _, module_name in ipairs(required_modules) do
 		local sanitized_module_name = module_name:gsub("%.", "_")
 		header = header .. "#include \"" .. sanitized_module_name .. ".hpp\"\n"
 	end
@@ -3006,7 +3023,10 @@ function CppTranslator:generate_hpp_from_context(ctx, file_name, is_main_script)
 		local hpp_header = "#ifndef LUAX_" .. string.upper(file_name) .. "_HPP\n#define LUAX_" .. string.upper(file_name) .. "_HPP\n\n#include \"lua_object.hpp\"\n\n"
 		local hpp_load_function_declaration = "LuaValueVector load();\n"
 		local global_var_extern_declarations = ""
-		for var_name, _ in pairs(ctx.module_global_vars) do
+		local global_names = {}
+		for var_name in pairs(ctx.module_global_vars) do global_names[#global_names + 1] = var_name end
+		table.sort(global_names)
+		for _, var_name in ipairs(global_names) do
 			global_var_extern_declarations = global_var_extern_declarations .. "extern LuaValue " .. var_name .. ";\n"
 		end
 		return hpp_header .. global_var_extern_declarations .. namespace_start .. hpp_load_function_declaration .. namespace_end .. "#endif\n"

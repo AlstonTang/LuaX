@@ -8,22 +8,30 @@ function Node:new(type, value, identifier)
 	return setmetatable(instance, Node)
 end
 
--- FIX: Use varargs (...) so it accepts infinite children
 function Node:AddChildren(...)
 	local children = self[5]
-	local args = {...}
 	if not children then
 		children = {}
 		self[5] = children
 	end
-	for i = 1, #args do
-		local child = args[i]
-		if child then table.insert(children, child) end
+	local child_count = #children
+	for i = 1, select("#", ...) do
+		local child = select(i, ...)
+		if child then
+			child_count = child_count + 1
+			children[child_count] = child
+		end
 	end
 end
 
 function Node:AddChild(child)
-	self:AddChildren(child)
+	if not child then return end
+	local children = self[5]
+	if not children then
+		children = {}
+		self[5] = children
+	end
+	children[#children + 1] = child
 end
 
 -- HELPER METHODS: Use these instead of raw index brackets in the future
@@ -41,7 +49,7 @@ function Node:get_all_children_of_type(type_name)
 	for i = 1, #children do
 		local child = children[i]
 		if child[1] == type_name then
-			table.insert(matching_children, child)
+			matching_children[#matching_children + 1] = child
 		end
 	end
 	return matching_children
@@ -62,7 +70,7 @@ end
 function Node:GenerateIterator(complete_stack)
 	local stack = {}
 	local function traverse(node)
-		table.insert(stack, node)
+		stack[#stack + 1] = node
 		local children = node[5]
 		if children then
 			for i = 1, #children do

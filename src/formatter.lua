@@ -1,131 +1,100 @@
--- Simple C++ Code Formatter
--- Provides basic formatting for generated C++ code without external dependencies
--- Optimized: uses string.byte() for character inspection to avoid temporary string allocations
+-- Deterministic streaming formatter for generated C++.
 
 local Formatter = {}
-
--- Pre-computed byte constants
-local BYTE_BACKSLASH = 92   -- byte('\\')
-local BYTE_DQUOTE    = 34   -- byte('"')
-local BYTE_SQUOTE    = 39   -- byte("'")
-local BYTE_SEMICOLON = 59   -- byte(';')
-local BYTE_LBRACE    = 123  -- byte('{')
-local BYTE_RBRACE    = 125  -- byte('}')
-local BYTE_SPACE     = 32   -- byte(' ')
-local BYTE_TAB       = 9    -- byte('\t')
 
 local byte = string.byte
 local sub = string.sub
 local concat = table.concat
 local rep = string.rep
 
--- Format C++ code by splitting multi-statement lines and adding proper indentation
+local BACKSLASH, DQUOTE, SQUOTE = 92, 34, 39
+local LBRACE, RBRACE = 123, 125
+local SLASH, STAR = 47, 42
+local SPACE, TAB, CR = 32, 9, 13
+
 function Formatter.format_cpp_code(code)
-	local formatted_lines = {}
-	local formatted_count = 0
+	local output = {}
+	local output_count = 0
 	local indent_level = 0
-	local indent_str = "\t"
-	
-	-- Process lines as they are found instead of first copying the entire input
-	-- into a second table. Generated files can contain tens of thousands of lines.
+	local block_comment = false
+
+	-- Stream lines instead of materializing line bytes or statement records.
 	for line in (code .. "\n"):gmatch("([^\n]*)\n") do
-		-- Trim whitespace
-		local trimmed = line:match("^%s*(.-)%s*$")
-		
-		if trimmed ~= "" then
-			local trimmed_len = #trimmed
-			-- Check if this line contains multiple statements (multiple semicolons)
-			local statements = {}
-			local statement_count = 0
-			local in_string = false
-			local in_char = false
-			local escape_next = false
-			local stmt_start = 1
+		local first = 1
+		local last = #line
+		while first <= last do
+			local c = byte(line, first)
+			if c ~= SPACE and c ~= TAB and c ~= CR then break end
+			first = first + 1
+		end
+		while last >= first do
+			local c = byte(line, last)
+			if c ~= SPACE and c ~= TAB and c ~= CR then break end
+			last = last - 1
+		end
+
+		if first > last then
+			output_count = output_count + 1
+			output[output_count] = ""
+		else
 			local open_braces = 0
 			local close_braces = 0
 			local leading_close_braces = 0
 			local at_statement_start = true
-			local trimmed_bytes = { byte(trimmed, 1, trimmed_len) }
+			local quote = nil
+			local escaped = false
 
-			for i = 1, trimmed_len do
-				local b = trimmed_bytes[i]
-				
-				if escape_next then
-					escape_next = false
-				elseif b == BYTE_BACKSLASH then
-					escape_next = true
-				elseif b == BYTE_DQUOTE and not in_char then
-					in_string = not in_string
-				elseif b == BYTE_SQUOTE and not in_string then
-					in_char = not in_char
-				elseif not in_string and not in_char then
-					if b == BYTE_LBRACE then
-						open_braces = open_braces + 1
-						at_statement_start = false
-					elseif b == BYTE_RBRACE then
-						close_braces = close_braces + 1
-						if at_statement_start then
-							leading_close_braces = leading_close_braces + 1
+			-- Most generated lines contain no lexical delimiter. Let the native
+			-- string scanner skip those lines without creating a byte array.
+			if block_comment or line:find("[{}\"'/]") then
+				local i = first
+				while i <= last do
+					local c = byte(line, i)
+					if block_comment then
+						if c == STAR and i < last and byte(line, i + 1) == SLASH then
+							block_comment = false
+							i = i + 1
 						end
-					elseif b ~= BYTE_SPACE and b ~= BYTE_TAB then
-						at_statement_start = false
+					elseif quote then
+						if escaped then
+							escaped = false
+						elseif c == BACKSLASH then
+							escaped = true
+						elseif c == quote then
+							quote = nil
+						end
+					else
+						if c == SLASH and i < last and byte(line, i + 1) == SLASH then
+							break
+						elseif c == SLASH and i < last and byte(line, i + 1) == STAR then
+							block_comment = true
+							i = i + 1
+							at_statement_start = false
+						elseif c == DQUOTE or c == SQUOTE then
+							quote = c
+							at_statement_start = false
+						elseif c == LBRACE then
+							open_braces = open_braces + 1
+							at_statement_start = false
+						elseif c == RBRACE then
+							close_braces = close_braces + 1
+							if at_statement_start then leading_close_braces = leading_close_braces + 1 end
+						elseif c ~= SPACE and c ~= TAB and c ~= CR then
+							at_statement_start = false
+						end
 					end
+					i = i + 1
+				end
+			end
 
-					if b == BYTE_SEMICOLON then
-						statement_count = statement_count + 1
-						local statement_offset = (statement_count - 1) * 4
-						statements[statement_offset + 1] = sub(trimmed, stmt_start, i)
-						statements[statement_offset + 2] = open_braces
-						statements[statement_offset + 3] = close_braces
-						statements[statement_offset + 4] = leading_close_braces
-						stmt_start = i + 1
-						open_braces = 0
-						close_braces = 0
-						leading_close_braces = 0
-						at_statement_start = true
-					end
-				end
-			end
-			
-			-- Add any remaining content
-			if stmt_start <= trimmed_len then
-				local remaining = sub(trimmed, stmt_start)
-				if remaining:match("%S") then
-					statement_count = statement_count + 1
-					local statement_offset = (statement_count - 1) * 4
-					statements[statement_offset + 1] = remaining
-					statements[statement_offset + 2] = open_braces
-					statements[statement_offset + 3] = close_braces
-					statements[statement_offset + 4] = leading_close_braces
-				end
-			end
-			
-			-- Process each statement
-			for statement_index = 1, statement_count do
-				local statement_offset = (statement_index - 1) * 4
-				local stmt = statements[statement_offset + 1]
-				local stmt_trimmed = stmt:match("^%s*(.-)%s*$")
-				local statement_leading_close = statements[statement_offset + 4]
-				
-				indent_level = math.max(0, indent_level - statement_leading_close)
-				
-				-- Add the formatted statement
-				local formatted_stmt = rep(indent_str, indent_level) .. stmt_trimmed
-				formatted_count = formatted_count + 1
-				formatted_lines[formatted_count] = formatted_stmt
-				
-				-- Adjust indent level for next line (account for non-leading braces)
-				indent_level = math.max(0, indent_level + statements[statement_offset + 2]
-					- (statements[statement_offset + 3] - statement_leading_close))
-			end
-		else
-			-- Preserve empty lines
-			formatted_count = formatted_count + 1
-			formatted_lines[formatted_count] = ""
+			indent_level = math.max(0, indent_level - leading_close_braces)
+			output_count = output_count + 1
+			output[output_count] = rep("\t", indent_level) .. sub(line, first, last)
+			indent_level = math.max(0, indent_level + open_braces - (close_braces - leading_close_braces))
 		end
 	end
-	
-	return concat(formatted_lines, "\n")
+
+	return concat(output, "\n")
 end
 
 return Formatter

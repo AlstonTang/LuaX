@@ -243,11 +243,12 @@ end
 
 run_command("mkdir -p " .. BUILD_DIR)
 
-local files_to_translate = {}
 local queue = {input_lua_file}
-local visited = {[input_lua_file] = true}
+local visited = {}
+visited[input_lua_file] = true
 local main_basename = path_to_out_file:match("([^/]+)$") or "main"
-files_to_translate[input_lua_file] = main_basename
+local output_names = {}
+output_names[input_lua_file] = main_basename
 
 local head = 1
 while head <= #queue do
@@ -257,7 +258,7 @@ while head <= #queue do
 	for _, dep in ipairs(deps) do
 		if not visited[dep.path] then
 			visited[dep.path] = true
-			files_to_translate[dep.path] = dep.name:gsub("%.", "_")
+			output_names[dep.path] = dep.name:gsub("%.", "_")
 			table.insert(queue, dep.path)
 		end
 	end
@@ -265,8 +266,9 @@ end
 
 local generated_basenames = {}
 
-for file_path, output_name in pairs(files_to_translate) do
-	table.insert(generated_basenames, output_name)
+for _, file_path in ipairs(queue) do
+	local output_name = output_names[file_path]
+	generated_basenames[#generated_basenames + 1] = output_name
 	local cpp_out = BUILD_DIR .. "/" .. output_name .. ".cpp"
 
 	if is_uptodate(file_path, cpp_out) then

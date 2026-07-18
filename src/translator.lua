@@ -15,8 +15,8 @@ function Parser:new(code)
 	instance.code = code
 	instance.position = 1
 	
-	-- Label Scoping Initialization
-	math.randomseed(os.time() + (#code * 100)) -- Simple seed based on time and code length
+	-- Labels must be reproducible across Lua and native self-hosting runs.
+	instance.label_counter = 0
 	instance.label_scope = {} -- Current map of raw_name -> unique_name
 	instance.label_scope_stack = {} -- Stack to handle nested functions
 
@@ -26,7 +26,8 @@ end
 -- Helper to handle unique label generation/retrieval within the current scope
 function Parser:get_unique_label(raw_name)
 	if not (self.label_scope[raw_name]) then
-		local unique_name = raw_name .. "_" .. tostring(math.random(100000))
+		self.label_counter = self.label_counter + 1
+		local unique_name = raw_name .. "_" .. tostring(self.label_counter)
 		self.label_scope[raw_name] = unique_name
 	end
 	return self.label_scope[raw_name]

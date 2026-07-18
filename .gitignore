@@ -14,6 +14,10 @@ temp*/
 luax*
 bench*
 test*
+!tests/
+!tests/test_patterns.lua
+!tests/test_formatter.lua
+!tests/test_call_abi.lua
 
 # CMake artifacts
 CMakeCache.txt

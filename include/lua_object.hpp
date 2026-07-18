@@ -20,6 +20,15 @@
 // Forward declaration
 class LuaObject;
 
+LuaValueVector& luax_get_ret_buf();
+void luax_release_ret_buf();
+
+struct LuaRetBufGuard {
+	LuaValueVector& buf;
+	LuaRetBufGuard() : buf(luax_get_ret_buf()) {}
+	~LuaRetBufGuard() { luax_release_ret_buf(); }
+};
+
 struct LuaString : public LuaRefCounted {
     std::string str;
     LuaString(std::string_view s) : str(s) {}
@@ -44,6 +53,10 @@ struct LuaCallable : public LuaRefCounted {
 	virtual LuaValue call1(LuaValueVector& out, const LuaValue& a1);
 	virtual LuaValue call2(LuaValueVector& out, const LuaValue& a1, const LuaValue& a2);
 	virtual LuaValue call3(LuaValueVector& out, const LuaValue& a1, const LuaValue& a2, const LuaValue& a3);
+	virtual LuaValue call0();
+	virtual LuaValue call1(const LuaValue& a1);
+	virtual LuaValue call2(const LuaValue& a1, const LuaValue& a2);
+	virtual LuaValue call3(const LuaValue& a1, const LuaValue& a2, const LuaValue& a3);
 };
 
 // Generic template to wrap ANY lambda/callable without std::function overhead
@@ -72,6 +85,7 @@ struct LuaSpecializedCallable<0, FVar, F0> final : public LuaCallable {
 	LuaSpecializedCallable(FVar&& v, F0&& s) : f_var(std::forward<FVar>(v)), f0(std::forward<F0>(s)) {}
 	void call(const LuaValue* args, size_t n, LuaValueVector& out) override { f_var(args, n, out); }
 	LuaValue call0(LuaValueVector& /*out*/) override { return f0(); }
+	LuaValue call0() override { return f0(); }
 };
 
 template <typename FVar, typename F1>
@@ -80,6 +94,7 @@ struct LuaSpecializedCallable<1, FVar, F1> final : public LuaCallable {
 	LuaSpecializedCallable(FVar&& v, F1&& s) : f_var(std::forward<FVar>(v)), f1(std::forward<F1>(s)) {}
 	void call(const LuaValue* args, size_t n, LuaValueVector& out) override { f_var(args, n, out); }
 	LuaValue call1(LuaValueVector& /*out*/, const LuaValue& a1) override { return f1(a1); }
+	LuaValue call1(const LuaValue& a1) override { return f1(a1); }
 };
 
 template <typename FVar, typename F2>
@@ -88,6 +103,7 @@ struct LuaSpecializedCallable<2, FVar, F2> final : public LuaCallable {
 	LuaSpecializedCallable(FVar&& v, F2&& s) : f_var(std::forward<FVar>(v)), f2(std::forward<F2>(s)) {}
 	void call(const LuaValue* args, size_t n, LuaValueVector& out) override { f_var(args, n, out); }
 	LuaValue call2(LuaValueVector& /*out*/, const LuaValue& a1, const LuaValue& a2) override { return f2(a1, a2); }
+	LuaValue call2(const LuaValue& a1, const LuaValue& a2) override { return f2(a1, a2); }
 };
 
 template <typename FVar, typename F3>
@@ -96,6 +112,7 @@ struct LuaSpecializedCallable<3, FVar, F3> final : public LuaCallable {
 	LuaSpecializedCallable(FVar&& v, F3&& s) : f_var(std::forward<FVar>(v)), f3(std::forward<F3>(s)) {}
 	void call(const LuaValue* args, size_t n, LuaValueVector& out) override { f_var(args, n, out); }
 	LuaValue call3(LuaValueVector& /*out*/, const LuaValue& a1, const LuaValue& a2, const LuaValue& a3) override { return f3(a1, a2, a3); }
+	LuaValue call3(const LuaValue& a1, const LuaValue& a2, const LuaValue& a3) override { return f3(a1, a2, a3); }
 };
 
 template <size_t Arity, typename FVar, typename FSpec>
@@ -497,6 +514,30 @@ inline LuaValue lua_call3(const LuaValue& callable, LuaValueVector& out, const L
 	const LuaValue args[] = {a1, a2, a3};
 	call_lua_value(callable, args, 3, out);
 	return out.empty() ? LuaValue() : std::move(out[0]);
+}
+
+inline LuaValue lua_call0(const LuaValue& callable) {
+	if (callable.index() == INDEX_FUNCTION) return callable.get<LuaCallable*>()->call0();
+	LuaRetBufGuard guard;
+	return lua_call0(callable, guard.buf);
+}
+
+inline LuaValue lua_call1(const LuaValue& callable, const LuaValue& a1) {
+	if (callable.index() == INDEX_FUNCTION) return callable.get<LuaCallable*>()->call1(a1);
+	LuaRetBufGuard guard;
+	return lua_call1(callable, guard.buf, a1);
+}
+
+inline LuaValue lua_call2(const LuaValue& callable, const LuaValue& a1, const LuaValue& a2) {
+	if (callable.index() == INDEX_FUNCTION) return callable.get<LuaCallable*>()->call2(a1, a2);
+	LuaRetBufGuard guard;
+	return lua_call2(callable, guard.buf, a1, a2);
+}
+
+inline LuaValue lua_call3(const LuaValue& callable, const LuaValue& a1, const LuaValue& a2, const LuaValue& a3) {
+	if (callable.index() == INDEX_FUNCTION) return callable.get<LuaCallable*>()->call3(a1, a2, a3);
+	LuaRetBufGuard guard;
+	return lua_call3(callable, guard.buf, a1, a2, a3);
 }
 
 // Helpers
@@ -1212,15 +1253,6 @@ LuaValue lua_logical_and(T&& left, F&& right_provider) {
 	}
 	return LuaValue(right_provider());
 }
-
-LuaValueVector& luax_get_ret_buf();
-void luax_release_ret_buf();
-
-struct LuaRetBufGuard {
-	LuaValueVector& buf;
-	LuaRetBufGuard() : buf(luax_get_ret_buf()) {}
-	~LuaRetBufGuard() { luax_release_ret_buf(); }
-};
 
 void luax_flush_thread_pool();
 

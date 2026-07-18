@@ -1288,6 +1288,26 @@ LuaValue LuaCallable::call3(LuaValueVector& out, const LuaValue& a1, const LuaVa
 	return out.empty() ? LuaValue() : std::move(out[0]);
 }
 
+LuaValue LuaCallable::call0() {
+	LuaRetBufGuard guard;
+	return call0(guard.buf);
+}
+
+LuaValue LuaCallable::call1(const LuaValue& a1) {
+	LuaRetBufGuard guard;
+	return call1(guard.buf, a1);
+}
+
+LuaValue LuaCallable::call2(const LuaValue& a1, const LuaValue& a2) {
+	LuaRetBufGuard guard;
+	return call2(guard.buf, a1, a2);
+}
+
+LuaValue LuaCallable::call3(const LuaValue& a1, const LuaValue& a2, const LuaValue& a3) {
+	LuaRetBufGuard guard;
+	return call3(guard.buf, a1, a2, a3);
+}
+
 void lua_xpcall(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 	if (n_args < 2) [[unlikely]] throw std::runtime_error("bad argument #2 to 'xpcall' (value expected)");
 	LuaValue func = args[0];
