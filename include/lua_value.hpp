@@ -7,6 +7,13 @@
 #include <cstring>
 #include <cstdint>
 #include <variant>
+#include <vector>
+#include <initializer_list>
+#include <iterator>
+#include <algorithm>
+#include <stdexcept>
+#include <type_traits>
+#include "pool_allocator.hpp"
 
 #if defined(_MSC_VER)
 #define LUAX_FORCE_INLINE __forceinline
@@ -37,11 +44,10 @@ enum LuaTypeIndex {
 	INDEX_DOUBLE = 2,
 	INDEX_INTEGER = 3,
 	INDEX_STRING = 4,
-	INDEX_STRING_VIEW = 5,
-	INDEX_OBJECT = 6,
-	INDEX_FUNCTION = 7,
-	INDEX_COROUTINE = 8,
-	INDEX_CFUNCTION = 9
+	INDEX_OBJECT = 5,
+	INDEX_FUNCTION = 6,
+	INDEX_COROUTINE = 7,
+	INDEX_CFUNCTION = 8
 };
 
 // NaN Boxing Constants
@@ -172,11 +178,6 @@ public:
     LUAX_FORCE_INLINE bool is_nil() const { return (data & TAG_MASK) == TAG_NIL; }
     
     template <typename T> T get() const;
-    template <typename T> const T* get_if() const {
-        // Limited implementation of get_if for variant compatibility
-        return nullptr; // Real implementation would need to store the T somewhere
-    }
-
     bool operator==(const LuaValue& other) const;
     bool operator!=(const LuaValue& other) const { return !(*this == other); }
 
@@ -198,10 +199,287 @@ struct LuaValueEq {
     bool operator()(std::string_view lhs, const LuaValue& rhs) const { return (*this)(rhs, lhs); }
 };
 
-#include "pool_allocator.hpp"
-#include <vector>
+class LuaSmallResults {
+public:
+	using value_type = LuaValue;
+	using allocator_type = PoolAllocator<LuaValue>;
+	using size_type = std::size_t;
+	using difference_type = std::ptrdiff_t;
+	using reference = LuaValue&;
+	using const_reference = const LuaValue&;
+	using pointer = LuaValue*;
+	using const_pointer = const LuaValue*;
+	using iterator = LuaValue*;
+	using const_iterator = const LuaValue*;
+	using reverse_iterator = std::reverse_iterator<iterator>;
+	using const_reverse_iterator = std::reverse_iterator<const_iterator>;
+	static constexpr size_type INLINE_CAPACITY = 4;
 
-using LuaValueVector = std::vector<LuaValue, PoolAllocator<LuaValue>>;
+	LuaSmallResults() = default;
+	explicit LuaSmallResults(size_type count) { resize(count); }
+	LuaSmallResults(size_type count, const LuaValue& value) { assign(count, value); }
+	template <typename InputIt, std::enable_if_t<!std::is_integral_v<InputIt>, int> = 0>
+	LuaSmallResults(InputIt first, InputIt last) { assign(first, last); }
+	LuaSmallResults(std::initializer_list<LuaValue> values) { assign(values); }
+	LuaSmallResults(const LuaSmallResults& other) { assign(other.begin(), other.end()); }
+	LuaSmallResults(LuaSmallResults&& other) noexcept { move_from(std::move(other)); }
+	~LuaSmallResults() { clear(); }
+
+	LuaSmallResults& operator=(const LuaSmallResults& other) {
+		if (this != &other) assign(other.begin(), other.end());
+		return *this;
+	}
+	LuaSmallResults& operator=(LuaSmallResults&& other) noexcept {
+		if (this != &other) {
+			clear();
+			overflow_.clear();
+			move_from(std::move(other));
+		}
+		return *this;
+	}
+	LuaSmallResults& operator=(std::initializer_list<LuaValue> values) {
+		assign(values);
+		return *this;
+	}
+
+	[[nodiscard]] bool empty() const noexcept { return size_ == 0; }
+	[[nodiscard]] size_type size() const noexcept { return size_; }
+	[[nodiscard]] size_type capacity() const noexcept {
+		return spilled_ ? overflow_.capacity() : INLINE_CAPACITY;
+	}
+	LuaValue* data() noexcept { return spilled_ ? overflow_.data() : inline_data(); }
+	const LuaValue* data() const noexcept { return spilled_ ? overflow_.data() : inline_data(); }
+	iterator begin() noexcept { return data(); }
+	iterator end() noexcept { return data() + size_; }
+	const_iterator begin() const noexcept { return data(); }
+	const_iterator end() const noexcept { return data() + size_; }
+	const_iterator cbegin() const noexcept { return begin(); }
+	const_iterator cend() const noexcept { return end(); }
+	reverse_iterator rbegin() noexcept { return reverse_iterator(end()); }
+	reverse_iterator rend() noexcept { return reverse_iterator(begin()); }
+	const_reverse_iterator rbegin() const noexcept { return const_reverse_iterator(end()); }
+	const_reverse_iterator rend() const noexcept { return const_reverse_iterator(begin()); }
+	const_reverse_iterator crbegin() const noexcept { return rbegin(); }
+	const_reverse_iterator crend() const noexcept { return rend(); }
+
+	LuaValue& operator[](size_type index) noexcept { return data()[index]; }
+	const LuaValue& operator[](size_type index) const noexcept { return data()[index]; }
+	LuaValue& at(size_type index) {
+		if (index >= size_) throw std::out_of_range("LuaSmallResults::at");
+		return data()[index];
+	}
+	const LuaValue& at(size_type index) const {
+		if (index >= size_) throw std::out_of_range("LuaSmallResults::at");
+		return data()[index];
+	}
+	LuaValue& front() noexcept { return data()[0]; }
+	const LuaValue& front() const noexcept { return data()[0]; }
+	LuaValue& back() noexcept { return data()[size_ - 1]; }
+	const LuaValue& back() const noexcept { return data()[size_ - 1]; }
+
+	void clear() noexcept {
+		if (spilled_) {
+			overflow_.clear();
+			spilled_ = false;
+		} else {
+			for (size_type i = 0; i < size_; ++i) inline_data()[i].~LuaValue();
+		}
+		size_ = 0;
+	}
+
+	void reserve(size_type requested) {
+		if (requested > INLINE_CAPACITY) spill(requested);
+	}
+	[[nodiscard]] size_type max_size() const noexcept { return overflow_.max_size(); }
+	allocator_type get_allocator() const noexcept { return allocator_type{}; }
+	void shrink_to_fit() {
+		if (spilled_ && size_ <= INLINE_CAPACITY) {
+			resize(size_);
+			overflow_.shrink_to_fit();
+		}
+		else if (spilled_) overflow_.shrink_to_fit();
+	}
+
+	void resize(size_type requested) {
+		if (requested > INLINE_CAPACITY) {
+			spill(requested);
+			overflow_.resize(requested);
+		} else if (spilled_) {
+			LuaValue saved[INLINE_CAPACITY];
+			const size_type retained = std::min(requested, size_);
+			for (size_type i = 0; i < retained; ++i) saved[i] = std::move(overflow_[i]);
+			overflow_.clear();
+			spilled_ = false;
+			for (size_type i = 0; i < retained; ++i) new (inline_data() + i) LuaValue(std::move(saved[i]));
+			for (size_type i = retained; i < requested; ++i) new (inline_data() + i) LuaValue();
+		} else {
+			if (requested < size_) {
+				for (size_type i = requested; i < size_; ++i) inline_data()[i].~LuaValue();
+			} else {
+				for (size_type i = size_; i < requested; ++i) new (inline_data() + i) LuaValue();
+			}
+		}
+		size_ = requested;
+	}
+	void resize(size_type requested, const LuaValue& value) {
+		if (requested <= size_) {
+			resize(requested);
+			return;
+		}
+		reserve(requested);
+		while (size_ < requested) push_back(value);
+	}
+
+	void push_back(const LuaValue& value) { emplace_value(value); }
+	void push_back(LuaValue&& value) { emplace_value(std::move(value)); }
+	template <typename... Args>
+	LuaValue& emplace_back(Args&&... args) {
+		LuaValue value(std::forward<Args>(args)...);
+		push_back(std::move(value));
+		return back();
+	}
+	void pop_back() {
+		if (size_ == 0) return;
+		if (spilled_) overflow_.pop_back();
+		else inline_data()[size_ - 1].~LuaValue();
+		--size_;
+	}
+
+	void assign(std::initializer_list<LuaValue> values) { assign(values.begin(), values.end()); }
+	void assign(size_type count, const LuaValue& value) {
+		clear();
+		reserve(count);
+		for (size_type i = 0; i < count; ++i) push_back(value);
+	}
+	template <typename InputIt>
+	void assign(InputIt first, InputIt last) {
+		clear();
+		if (first == last) return;
+		using Category = typename std::iterator_traits<InputIt>::iterator_category;
+		if constexpr (std::is_base_of_v<std::forward_iterator_tag, Category>) {
+			const auto distance = std::distance(first, last);
+			if (distance > 0) reserve(static_cast<size_type>(distance));
+		}
+		for (; first != last; ++first) push_back(*first);
+	}
+
+	iterator insert(const_iterator position, const LuaValue& value) {
+		LuaValue copy = value;
+		return insert(position, &copy, &copy + 1);
+	}
+	iterator insert(const_iterator position, LuaValue&& value) {
+		const size_type offset = static_cast<size_type>(position - begin());
+		LuaSmallResults tail(begin() + offset, end());
+		resize(offset);
+		push_back(std::move(value));
+		for (auto& item : tail) push_back(std::move(item));
+		return begin() + offset;
+	}
+	iterator insert(const_iterator position, size_type count, const LuaValue& value) {
+		const size_type offset = static_cast<size_type>(position - begin());
+		LuaValue copy = value;
+		LuaSmallResults tail(begin() + offset, end());
+		resize(offset);
+		for (size_type i = 0; i < count; ++i) push_back(copy);
+		for (auto& item : tail) push_back(std::move(item));
+		return begin() + offset;
+	}
+	iterator insert(const_iterator position, std::initializer_list<LuaValue> values) {
+		return insert(position, values.begin(), values.end());
+	}
+	template <typename... Args>
+	iterator emplace(const_iterator position, Args&&... args) {
+		LuaValue value(std::forward<Args>(args)...);
+		return insert(position, std::move(value));
+	}
+
+	template <typename InputIt>
+	iterator insert(const_iterator position, InputIt first, InputIt last) {
+		const size_type offset = static_cast<size_type>(position - begin());
+		LuaSmallResults tail;
+		tail.assign(begin() + offset, end());
+		resize(offset);
+		for (; first != last; ++first) push_back(*first);
+		for (const auto& value : tail) push_back(value);
+		return begin() + offset;
+	}
+
+	iterator erase(const_iterator position) {
+		const size_type offset = static_cast<size_type>(position - begin());
+		for (size_type i = offset + 1; i < size_; ++i) data()[i - 1] = std::move(data()[i]);
+		pop_back();
+		return begin() + std::min(offset, size_);
+	}
+	iterator erase(const_iterator first, const_iterator last) {
+		const size_type offset = static_cast<size_type>(first - begin());
+		const size_type count = static_cast<size_type>(last - first);
+		for (size_type i = offset + count; i < size_; ++i) data()[i - count] = std::move(data()[i]);
+		for (size_type i = 0; i < count; ++i) pop_back();
+		return begin() + std::min(offset, size_);
+	}
+	void swap(LuaSmallResults& other) noexcept {
+		if (this == &other) return;
+		LuaSmallResults temporary(std::move(*this));
+		*this = std::move(other);
+		other = std::move(temporary);
+	}
+
+private:
+	template <typename T>
+	void emplace_value(T&& value) {
+		if (!spilled_ && size_ < INLINE_CAPACITY) {
+			new (inline_data() + size_) LuaValue(std::forward<T>(value));
+			++size_;
+			return;
+		}
+		if (!spilled_) spill(std::max<size_type>(INLINE_CAPACITY * 2, size_ + 1));
+		overflow_.push_back(std::forward<T>(value));
+		++size_;
+	}
+
+	void spill(size_type requested) {
+		if (!spilled_) {
+			overflow_.clear();
+			overflow_.reserve(requested);
+			for (size_type i = 0; i < size_; ++i) {
+				overflow_.push_back(std::move(inline_data()[i]));
+				inline_data()[i].~LuaValue();
+			}
+			spilled_ = true;
+		} else {
+			overflow_.reserve(requested);
+		}
+	}
+
+	void move_from(LuaSmallResults&& other) {
+		size_ = other.size_;
+		spilled_ = other.spilled_;
+		if (spilled_) {
+			overflow_ = std::move(other.overflow_);
+		} else {
+			for (size_type i = 0; i < size_; ++i) {
+				new (inline_data() + i) LuaValue(std::move(other.inline_data()[i]));
+				other.inline_data()[i].~LuaValue();
+			}
+		}
+		other.size_ = 0;
+		other.spilled_ = false;
+	}
+
+	LuaValue* inline_data() noexcept {
+		return std::launder(reinterpret_cast<LuaValue*>(inline_storage_));
+	}
+	const LuaValue* inline_data() const noexcept {
+		return std::launder(reinterpret_cast<const LuaValue*>(inline_storage_));
+	}
+
+	alignas(LuaValue) std::byte inline_storage_[sizeof(LuaValue) * INLINE_CAPACITY];
+	std::vector<LuaValue, PoolAllocator<LuaValue>> overflow_;
+	size_type size_{0};
+	bool spilled_{false};
+};
+
+using LuaValueVector = LuaSmallResults;
 typedef void (*LuaCFunctionTyped)(const LuaValue*, size_t, LuaValueVector&);
 
 // Declarations of specializations to avoid instantiation order issues
@@ -234,7 +512,7 @@ template <> inline double LuaValue::get<double>() const {
     return d;
 }
 
-// Compatibility overloads for std::get and std::get_if
+// Compatibility overloads for std::get
 namespace std {
     template <typename T>
     inline T get(const LuaValue& v) { return v.get<T>(); }
@@ -246,16 +524,10 @@ namespace std {
         else if constexpr (I == INDEX_DOUBLE) return v.get<double>();
         else if constexpr (I == INDEX_INTEGER) return v.get<long long>();
         else if constexpr (I == INDEX_STRING) return v.get<std::string_view>();
-        else if constexpr (I == INDEX_STRING_VIEW) return v.get<std::string_view>();
         else if constexpr (I == INDEX_OBJECT) return v.get<LuaObject*>();
         else if constexpr (I == INDEX_FUNCTION) return v.get<LuaCallable*>();
         else if constexpr (I == INDEX_COROUTINE) return v.get<LuaCoroutine*>();
         else if constexpr (I == INDEX_CFUNCTION) return v.get<LuaCFunction>();
-    }
-
-    template <typename T>
-    inline const T* get_if(const LuaValue* v) {
-        return nullptr; // Real implementation needed
     }
 }
 

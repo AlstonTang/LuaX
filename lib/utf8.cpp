@@ -115,7 +115,6 @@ void utf8_codepoint(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 	std::string s;
 	switch (s_val.index()) {
 		case INDEX_STRING: s = std::string(s_val.get<std::string_view>()); break;
-		case INDEX_STRING_VIEW: s = std::string(s_val.get<std::string_view>()); break;
 		default:
 			throw std::runtime_error("bad argument #1 to 'codepoint' (string expected)");
 	}
@@ -181,7 +180,6 @@ void utf8_codes_iterator(const LuaValue* args, size_t n_args, LuaValueVector& ou
 	std::string s;
 	switch (s_val.index()) {
 		case INDEX_STRING: s = std::string(s_val.get<std::string_view>()); break;
-		case INDEX_STRING_VIEW: s = std::string(s_val.get<std::string_view>()); break;
 		default:
 			out.assign({LuaValue()});
 			return;
@@ -215,7 +213,7 @@ void utf8_codes_iterator(const LuaValue* args, size_t n_args, LuaValueVector& ou
 
 void utf8_codes(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 	LuaValue s_val = args[0];
-	if (s_val.index() != INDEX_STRING && s_val.index() != INDEX_STRING_VIEW) {
+	if (s_val.index() != INDEX_STRING) {
 		throw std::runtime_error("bad argument #1 to 'codes' (string expected)");
 	}
 	out.assign({LUA_C_FUNC(utf8_codes_iterator), s_val, LuaValue(0.0)});
@@ -228,7 +226,6 @@ void utf8_len(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 	std::string s;
 	switch (s_val.index()) {
 		case INDEX_STRING: s = std::string(s_val.get<std::string_view>()); break;
-		case INDEX_STRING_VIEW: s = std::string(s_val.get<std::string_view>()); break;
 		default:
 			throw std::runtime_error("bad argument #1 to 'len' (string expected)");
 	}
@@ -253,7 +250,6 @@ void utf8_offset(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 	std::string s;
 	switch (s_val.index()) {
 		case INDEX_STRING: s = std::string(s_val.get<std::string_view>()); break;
-		case INDEX_STRING_VIEW: s = std::string(s_val.get<std::string_view>()); break;
 		default:
 			throw std::runtime_error("bad argument #1 to 'offset' (string expected)");
 	}

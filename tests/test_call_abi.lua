@@ -34,6 +34,45 @@ end
 local closure = make_closure(3)
 assert(closure(4) == 7, "closure")
 
+local shared_counter = 0
+local function increment_shared_counter(delta)
+    shared_counter = shared_counter + delta
+    return shared_counter
+end
+assert(increment_shared_counter(1) == 1, "fixed closure entry")
+local increment_alias = increment_shared_counter
+assert(increment_alias(2) == 3, "generic closure entry")
+local counter_ok, counter_value = pcall(increment_alias, 3)
+assert(counter_ok and counter_value == 6, "protected generic closure entry")
+
+local function build_escaping_recursive()
+    local function recursive_factory(n)
+        if n == 0 then return 1 end
+        return n * recursive_factory(n - 1)
+    end
+    return function() return recursive_factory(6) end
+end
+local escaping_recursive = build_escaping_recursive()
+assert(escaping_recursive() == 720, "recursive closure lifetime")
+
+local shadowed_value = 10
+local function build_shadowed_closure()
+    local before_shadow = shadowed_value
+    local shadowed_value = 5
+    return function() return before_shadow + shadowed_value end
+end
+assert(build_shadowed_closure()() == 15, "lexical closure capture")
+
+local loop_value = 99
+local function build_loop_closure()
+    local result = nil
+    for loop_value = 1, 1 do
+        result = function() return loop_value end
+    end
+    return result
+end
+assert(build_loop_closure()() == 1 and loop_value == 99, "loop capture shadowing")
+
 local function varargs(...)
     return select("#", ...), ...
 end

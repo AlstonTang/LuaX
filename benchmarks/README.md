@@ -14,12 +14,20 @@ observable checksum. Seven measured runs and one warm-up are used by default.
 ```sh
 python3 tooling/runtime_benchmarks.py --luax ./build/luax
 python3 tooling/runtime_benchmarks.py --luax ./build/luax --check
+python3 tooling/runtime_benchmarks.py --luax ./build/luax --reference-luax /path/to/previous/luax --check
 python3 tooling/runtime_benchmarks.py --luax ./build/luax --quick --runs 1 --warmups 0
 ```
 
-`--check` fails when the geometric mean of comparable runtime groups is more
-than 5% slower than `runtime_baseline.json`. Quick runs deliberately cannot be
-used as a regression gate because their loop counts differ from the baseline.
+`--check` fails when the geometric mean of comparable non-coroutine runtime
+groups is more than 5% slower than `runtime_baseline.json`. Coroutine timing is
+reported separately because package 3 has its own 10x acceptance gate. Quick
+runs deliberately cannot be used as a regression gate because their loop counts
+differ from the baseline.
+
+For a sequential work-package gate, pass the previous package's executable with
+`--reference-luax`. The driver still reports the versioned baseline ratios, but
+uses a live geometric-mean comparison for the pass/fail decision. This controls
+for CPU frequency and host-load drift without rewriting historical medians.
 
 The recorded pre-state-machine 10,000-yield LuaX baseline is 0.0659 seconds.
 Package 3 must reduce this to at most 0.00659 seconds and create 500 suspended
@@ -31,6 +39,7 @@ Run these gates before recording new baseline values:
 
 ```sh
 ./clean_compile_self.sh
+c++ -std=c++20 -Iinclude tests/test_small_results.cpp -o /tmp/luax-small-results-test && /tmp/luax-small-results-test
 python3 tooling/run_test_suite.py --luax ./build/luax
 python3 tooling/check_determinism.py --luax ./build/luax
 python3 tooling/check_lua54_differential.py --luax ./build/luax

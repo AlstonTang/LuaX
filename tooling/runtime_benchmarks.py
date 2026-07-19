@@ -91,6 +91,10 @@ def measure_rss(executable: pathlib.Path, count: int, seed: int) -> int | None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--luax", type=pathlib.Path, default=ROOT / "build" / "luax")
+    parser.add_argument(
+        "--reference-luax", type=pathlib.Path,
+        help="also benchmark a previous-package LuaX binary and use the live paired result for --check",
+    )
     parser.add_argument("--baseline", type=pathlib.Path, default=DEFAULT_BASELINE)
     parser.add_argument("--runs", type=int, default=7)
     parser.add_argument("--warmups", type=int, default=1)
@@ -112,6 +116,11 @@ def main() -> int:
         modernization_exe, modernization_build, modernization_size = compile_lua(
             args.luax.resolve(), ROOT / "tests" / "benchmark_modernization.lua", work, "modernization"
         )
+        reference_exe: pathlib.Path | None = None
+        if args.reference_luax:
+            reference_exe, _, _ = compile_lua(
+                args.reference_luax.resolve(), ROOT / "tests" / "benchmark_runtime.lua", work, "reference-runtime"
+            )
 
         results: dict[str, object] = {
             "schema_version": 1,
@@ -136,6 +145,16 @@ def main() -> int:
             count = max(1, int(config["count"] * scale))
             groups[mode] = measure(runtime_exe, count, config["seed"], mode, args.warmups, args.runs)
 
+        reference_groups: dict[str, object] = {}
+        if reference_exe:
+            for mode in ("calls", "tables", "methods", "metatables", "mixed"):
+                config = baseline["groups"][mode]
+                count = max(1, int(config["count"] * scale))
+                reference_groups[mode] = measure(
+                    reference_exe, count, config["seed"], mode, args.warmups, args.runs
+                )
+            results["reference_groups"] = reference_groups
+
         modernization_groups = {
             "coroutine_create": (500, 101),
             "yield_round_trip": (10000, 101),
@@ -153,21 +172,45 @@ def main() -> int:
         )
 
         ratios = []
+        non_coroutine_ratios = []
         for mode, config in baseline["groups"].items():
             measured = groups.get(mode)
             if measured is not None:
-                ratios.append(measured["median_seconds"] / config["median_seconds"])
+                ratio = measured["median_seconds"] / config["median_seconds"]
+                ratios.append(ratio)
+                if mode != "yield_round_trip":
+                    non_coroutine_ratios.append(ratio)
         geomean_ratio = math.exp(sum(math.log(value) for value in ratios) / len(ratios))
+        non_coroutine_geomean_ratio = math.exp(
+            sum(math.log(value) for value in non_coroutine_ratios) / len(non_coroutine_ratios)
+        )
         results["baseline_geomean_ratio"] = geomean_ratio
         results["baseline_geomean_regression"] = geomean_ratio - 1.0
+        results["non_coroutine_geomean_ratio"] = non_coroutine_geomean_ratio
+        results["non_coroutine_geomean_regression"] = non_coroutine_geomean_ratio - 1.0
         results["allowed_geomean_regression"] = baseline["allowed_geomean_regression"]
+
+        gate_ratio = non_coroutine_geomean_ratio
+        gate_source = "recorded_baseline"
+        if reference_groups:
+            paired_ratios = [
+                groups[mode]["median_seconds"] / reference_groups[mode]["median_seconds"]
+                for mode in ("calls", "tables", "methods", "metatables", "mixed")
+            ]
+            gate_ratio = math.exp(sum(math.log(value) for value in paired_ratios) / len(paired_ratios))
+            gate_source = "live_reference"
+            results["live_reference_geomean_ratio"] = gate_ratio
+            results["live_reference_geomean_regression"] = gate_ratio - 1.0
+        results["gate_source"] = gate_source
+        results["gate_geomean_ratio"] = gate_ratio
+        results["gate_geomean_regression"] = gate_ratio - 1.0
 
         encoded = json.dumps(results, indent=2, sort_keys=True) + "\n"
         print(encoded, end="")
         if args.output:
             args.output.write_text(encoded)
 
-        if args.check and geomean_ratio - 1.0 > baseline["allowed_geomean_regression"]:
+        if args.check and gate_ratio - 1.0 > baseline["allowed_geomean_regression"]:
             return 1
     return 0
 

@@ -22,6 +22,8 @@ test*
 !tests/benchmark_runtime.lua
 !tests/benchmark_modernization.lua
 !tests/differential_lua54.lua
+!tests/test_small_results.cpp
+!tests/test_call_foundation.cpp
 !benchmarks/
 !benchmarks/**
 

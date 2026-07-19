@@ -16,6 +16,9 @@
 #include <iostream>
 #include <atomic>
 #include <climits>
+#include <exception>
+#include <tuple>
+#include <type_traits>
 
 // Forward declaration
 class LuaObject;
@@ -44,6 +47,150 @@ struct LuaString : public LuaRefCounted {
     }
 };
 
+struct LuaCallContext {
+	// Package 3 will attach the active coroutine frame and continuation policy.
+	// Package 2 keeps synchronous calls source-compatible through this context.
+	bool continuation_aware{false};
+};
+
+class LuaTask {
+public:
+	enum class Status : unsigned char { Completed, Suspended, Failed };
+
+	LuaTask() = default;
+	explicit LuaTask(LuaSmallResults results)
+		: status_(Status::Completed), results_(std::move(results)) {}
+	explicit LuaTask(std::exception_ptr error)
+		: status_(Status::Failed), error_(std::move(error)) {}
+
+	[[nodiscard]] Status status() const noexcept { return status_; }
+	[[nodiscard]] bool done() const noexcept { return status_ != Status::Suspended; }
+	LuaSmallResults& results() & { return results_; }
+	const LuaSmallResults& results() const & { return results_; }
+	LuaSmallResults take_results() {
+		if (error_) std::rethrow_exception(error_);
+		return std::move(results_);
+	}
+	void rethrow_if_failed() const { if (error_) std::rethrow_exception(error_); }
+
+private:
+	Status status_{Status::Completed};
+	LuaSmallResults results_;
+	std::exception_ptr error_;
+};
+
+struct LuaRecursiveCallCell : LuaRefCounted {
+	LuaValue callable;
+	LuaValue get() const { return callable; }
+};
+
+template <typename T>
+class LuaIntrusivePtr {
+public:
+	LuaIntrusivePtr() = default;
+	explicit LuaIntrusivePtr(T* value) : value_(value) { retain(); }
+	LuaIntrusivePtr(const LuaIntrusivePtr& other) : value_(other.value_) { retain(); }
+	LuaIntrusivePtr(LuaIntrusivePtr&& other) noexcept : value_(other.value_) { other.value_ = nullptr; }
+	~LuaIntrusivePtr() { release(); }
+
+	LuaIntrusivePtr& operator=(const LuaIntrusivePtr& other) {
+		if (this != &other) {
+			T* next = other.value_;
+			if (next) next->retain();
+			release();
+			value_ = next;
+		}
+		return *this;
+	}
+	LuaIntrusivePtr& operator=(LuaIntrusivePtr&& other) noexcept {
+		if (this != &other) {
+			release();
+			value_ = other.value_;
+			other.value_ = nullptr;
+		}
+		return *this;
+	}
+
+	T* get() const noexcept { return value_; }
+	T* operator->() const noexcept { return value_; }
+	explicit operator bool() const noexcept { return value_ != nullptr; }
+
+private:
+	void retain() { if (value_) value_->retain(); }
+	void release() { if (value_) value_->release(); }
+	T* value_{nullptr};
+};
+
+template <typename T, typename... Args>
+LuaIntrusivePtr<T> make_lua_intrusive(Args&&... args) {
+	return LuaIntrusivePtr<T>(new T(std::forward<Args>(args)...));
+}
+
+class LuaClosureEnvironment : public LuaRefCounted {
+public:
+	using TraceVisitor = void (*)(const LuaValue&, void*);
+	void* operator new(std::size_t size) {
+		return ::operator new(size);
+	}
+	void operator delete(void* ptr, std::size_t size) noexcept {
+		::operator delete(ptr, size);
+	}
+	virtual void trace(TraceVisitor, void*) const {}
+	~LuaClosureEnvironment() override = default;
+};
+
+template <typename... Values>
+class LuaGeneratedClosureEnvironment final : public LuaClosureEnvironment {
+public:
+	explicit LuaGeneratedClosureEnvironment(Values... initial)
+		: values(std::move(initial)...) {
+		luax_alloc_stats::record_object_allocate(
+			LuaAllocObjectType::ClosureEnvironment, sizeof(*this));
+	}
+	~LuaGeneratedClosureEnvironment() override {
+		luax_alloc_stats::record_object_deallocate(LuaAllocObjectType::ClosureEnvironment);
+	}
+	void trace(TraceVisitor visitor, void* context) const override {
+		std::apply([&](const auto&... value) {
+			(trace_one(value, visitor, context), ...);
+		}, values);
+	}
+	std::tuple<Values...> values;
+
+private:
+	template <typename T>
+	static void trace_one(const T& value, TraceVisitor visitor, void* context) {
+		using Value = std::remove_cvref_t<T>;
+		if constexpr (std::is_same_v<Value, LuaValue>) {
+			visitor(value, context);
+		} else if constexpr (std::is_same_v<Value, LuaIntrusivePtr<LuaRecursiveCallCell>>) {
+			if (value) visitor(value->callable, context);
+		}
+	}
+};
+
+template <typename... Values>
+auto make_lua_closure_environment(Values&&... values) {
+	using Environment = LuaGeneratedClosureEnvironment<std::decay_t<Values>...>;
+	return make_lua_intrusive<Environment>(std::forward<Values>(values)...);
+}
+
+template <typename F>
+class LuaClosureEnvironmentImpl final : public LuaClosureEnvironment {
+public:
+	explicit LuaClosureEnvironmentImpl(F&& value) : function(std::forward<F>(value)) {
+		luax_alloc_stats::record_object_allocate(
+			LuaAllocObjectType::ClosureEnvironment, sizeof(*this));
+	}
+	~LuaClosureEnvironmentImpl() override {
+		luax_alloc_stats::record_object_deallocate(LuaAllocObjectType::ClosureEnvironment);
+	}
+	void invoke(const LuaValue* args, size_t n_args, LuaValueVector& out) {
+		function(args, n_args, out);
+	}
+	F function;
+};
+
 // Virtual Base Class for all callable entities (Functions, Closures, C++ built-ins)
 struct LuaCallable : public LuaRefCounted {
 	virtual ~LuaCallable() = default;
@@ -59,6 +206,7 @@ struct LuaCallable : public LuaRefCounted {
 	
 	// Core signature for variadic/multi-return calls
 	virtual void call(const LuaValue* args, size_t n_args, LuaValueVector& out_result) = 0;
+	virtual LuaTask start(LuaCallContext& context, const LuaValue* args, size_t n_args);
 
 	// Optimization: Direct overloads for single-return calls
 	virtual LuaValue call0(LuaValueVector& out);
@@ -75,6 +223,10 @@ struct LuaCallable : public LuaRefCounted {
 	virtual void call3_discard(const LuaValue& a1, const LuaValue& a2, const LuaValue& a3);
 };
 
+LuaTask lua_call_async(
+	LuaCallContext& context, const LuaValue& callable,
+	const LuaValue* args = nullptr, size_t n_args = 0);
+
 // Generic template to wrap ANY lambda/callable without std::function overhead
 template <typename F>
 struct LuaLambdaCallable final : public LuaCallable {
@@ -86,9 +238,43 @@ struct LuaLambdaCallable final : public LuaCallable {
 	}
 };
 
+template <size_t Arity, typename Environment>
+struct LuaEnvironmentCallable final : public LuaCallable {
+	LuaIntrusivePtr<Environment> environment;
+	explicit LuaEnvironmentCallable(LuaIntrusivePtr<Environment> value)
+		: environment(std::move(value)) {}
+	void call(const LuaValue* args, size_t n, LuaValueVector& out) override {
+		environment->invoke(args, n, out);
+	}
+
+	LuaValue invoke_one(const LuaValue* args, size_t n) {
+		LuaSmallResults out;
+		environment->invoke(args, n, out);
+		return out.empty() ? LuaValue() : std::move(out[0]);
+	}
+	LuaValue call0() override { return invoke_one(nullptr, 0); }
+	LuaValue call1(const LuaValue& a1) override {
+		const LuaValue args[] = {a1}; return invoke_one(args, 1);
+	}
+	LuaValue call2(const LuaValue& a1, const LuaValue& a2) override {
+		const LuaValue args[] = {a1, a2}; return invoke_one(args, 2);
+	}
+	LuaValue call3(const LuaValue& a1, const LuaValue& a2, const LuaValue& a3) override {
+		const LuaValue args[] = {a1, a2, a3}; return invoke_one(args, 3);
+	}
+	void call0_discard() override { (void)invoke_one(nullptr, 0); }
+	void call1_discard(const LuaValue& a1) override { (void)call1(a1); }
+	void call2_discard(const LuaValue& a1, const LuaValue& a2) override { (void)call2(a1, a2); }
+	void call3_discard(const LuaValue& a1, const LuaValue& a2, const LuaValue& a3) override {
+		(void)call3(a1, a2, a3);
+	}
+};
+
 template <typename F>
 inline LuaCallable* make_lua_callable(F&& f) {
-    return new LuaLambdaCallable<F>(std::forward<F>(f));
+	using Environment = LuaClosureEnvironmentImpl<F>;
+	auto environment = make_lua_intrusive<Environment>(std::forward<F>(f));
+	return new LuaEnvironmentCallable<static_cast<size_t>(-1), Environment>(std::move(environment));
 }
 
 // Specialized templates for functions with known arity to provide direct overrides
@@ -140,6 +326,13 @@ inline LuaCallable* make_specialized_callable(FVar&& v, FSpec&& s) {
     return new LuaSpecializedCallable<Arity, FVar, FSpec>(std::forward<FVar>(v), std::forward<FSpec>(s));
 }
 
+template <size_t Arity, typename FVar>
+inline LuaCallable* make_specialized_callable(FVar&& v) {
+	using Environment = LuaClosureEnvironmentImpl<FVar>;
+	auto environment = make_lua_intrusive<Environment>(std::forward<FVar>(v));
+	return new LuaEnvironmentCallable<Arity, Environment>(std::move(environment));
+}
+
 // LuaObject Definition
 class LuaObject : public LuaRefCounted {
 public:
@@ -165,7 +358,7 @@ public:
 	};
 	struct MetamethodRef { const LuaValue* index; const LuaValue* newindex; };
 	
-	virtual ~LuaObject() = default;
+	virtual ~LuaObject();
 	
 	// Hybrid storage: small vector for few properties, map for many.
 	struct PropPair {
@@ -187,7 +380,6 @@ public:
 
 	static LuaValue intern_key(const LuaValue& v) {
 		if (v.index() == INDEX_STRING) return intern(v.get<std::string_view>());
-		if (v.index() == INDEX_STRING_VIEW) return intern(v.get<std::string_view>());
 		return v;
 	}
 
@@ -206,9 +398,6 @@ public:
 		if (idx == INDEX_STRING) {
 			return get(std::string_view(key.get<std::string_view>()));
 		}
-		if (idx == INDEX_STRING_VIEW) {
-			return get(key.get<std::string_view>());
-		}
 		return get_item(key);
 	}
 
@@ -221,8 +410,6 @@ public:
 		auto idx = key.index();
 		if (idx == INDEX_STRING) {
 			set(std::string_view(key.get<std::string_view>()), value);
-		} else if (idx == INDEX_STRING_VIEW) {
-			set(key.get<std::string_view>(), value);
 		} else {
 			set_item(key, value);
 		}
@@ -791,10 +978,6 @@ inline char lua_get_char(const LuaValue& v) {
 			const auto& s = v.get<std::string_view>();
 			return s.size() == 1 ? s[0] : '\0';
 		}
-		case INDEX_STRING_VIEW: {
-			const auto& sv = v.get<std::string_view>();
-			return sv.size() == 1 ? sv[0] : '\0';
-		}
 		default:
 			return '\0';
 	}
@@ -866,7 +1049,7 @@ bool lua_greater_equals(const LuaValue& a, const LuaValue& b);
 
 // Optimized Single-Character Access (replaces str:sub(i, i))
 inline const LuaValue& lua_string_char_at(const LuaValue& str, long long i) {
-	if (str.index() == INDEX_STRING || str.index() == INDEX_STRING_VIEW) {
+	if (str.index() == INDEX_STRING) {
 		std::string_view sv = str.get<std::string_view>();
 		if (i >= 1 && i <= static_cast<long long>(sv.size())) {
 			return LuaObject::get_single_char(static_cast<unsigned char>(sv[i - 1]));
@@ -885,7 +1068,7 @@ inline const LuaValue& lua_string_char_at(const LuaValue& str, const LuaValue& p
 
 // Optimized Byte Access (replaces str:byte(i))
 inline long long lua_string_byte_at_raw(const LuaValue& str, long long i) {
-	if (str.index() == INDEX_STRING || str.index() == INDEX_STRING_VIEW) {
+	if (str.index() == INDEX_STRING) {
 		std::string_view sv = str.get<std::string_view>();
 		if (i >= 1 && i <= static_cast<long long>(sv.size())) {
 			return static_cast<long long>(static_cast<unsigned char>(sv[i - 1]));
@@ -916,7 +1099,7 @@ inline LuaValue lua_string_byte_at(const LuaValue& str, const LuaValue& pos) {
 
 // Optimized String View Overloads
 inline bool lua_equals(const LuaValue& a, std::string_view b) {
-	if (a.index() == INDEX_STRING || a.index() == INDEX_STRING_VIEW) return a.get<std::string_view>() == b;
+	if (a.index() == INDEX_STRING) return a.get<std::string_view>() == b;
 	return false;
 }
 inline bool lua_equals(std::string_view a, const LuaValue& b) { return lua_equals(b, a); }
@@ -961,11 +1144,11 @@ inline bool lua_not_equals(const LuaValue& a, int b) { return !lua_equals(a, b);
 inline bool lua_not_equals(int a, const LuaValue& b) { return !lua_equals(b, a); }
 
 inline bool lua_less_than(const LuaValue& a, std::string_view b) {
-	if (a.index() == INDEX_STRING || a.index() == INDEX_STRING_VIEW) return a.get<std::string_view>() < b;
+	if (a.index() == INDEX_STRING) return a.get<std::string_view>() < b;
 	return lua_less_than(a, LuaValue(b));
 }
 inline bool lua_less_than(std::string_view a, const LuaValue& b) {
-	if (b.index() == INDEX_STRING || b.index() == INDEX_STRING_VIEW) return a < b.get<std::string_view>();
+	if (b.index() == INDEX_STRING) return a < b.get<std::string_view>();
 	return lua_less_than(LuaValue(a), b);
 }
 inline bool lua_less_than(const LuaValue& a, const std::string& b) { return lua_less_than(a, std::string_view(b)); }
@@ -1439,9 +1622,7 @@ inline bool lua_equals(const LuaValue& a, const LuaValue& b) {
 		if (lidx == INDEX_INTEGER && ridx == INDEX_DOUBLE)
 			return static_cast<double>(a.get<long long>()) == b.get<double>();
 		
-		// Handle String vs StringView
-		if ((lidx == INDEX_STRING || lidx == INDEX_STRING_VIEW) &&
-			(ridx == INDEX_STRING || ridx == INDEX_STRING_VIEW)) {
+		if (lidx == INDEX_STRING && ridx == INDEX_STRING) {
 			std::string_view sa = a.get<std::string_view>();
 			std::string_view sb = b.get<std::string_view>();
 			return sa == sb;
@@ -1455,11 +1636,6 @@ inline bool lua_equals(const LuaValue& a, const LuaValue& b) {
 		case INDEX_BOOLEAN: return a.get<bool>() == b.get<bool>();
 		case INDEX_DOUBLE:  return a.get<double>() == b.get<double>();
 		case INDEX_INTEGER: return a.get<long long>() == b.get<long long>();
-		case INDEX_STRING_VIEW: {
-			auto s1 = a.get<std::string_view>();
-			auto s2 = b.get<std::string_view>();
-			return (s1.data() == s2.data() && s1.size() == s2.size()) || (s1 == s2);
-		}
 		case INDEX_STRING: {
 			uint64_t a_ptr = a.raw_data() & PAYLOAD_MASK;
 			uint64_t b_ptr = b.raw_data() & PAYLOAD_MASK;

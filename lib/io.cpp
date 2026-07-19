@@ -261,7 +261,7 @@ void LuaFile::write(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 	// args[0] is self. Write args[1]...args[N]
 	for (size_t i = 1; i < n_args; ++i) {
 		const auto& arg = args[i];
-		if (arg.index() == INDEX_STRING || arg.index() == INDEX_STRING_VIEW) {
+		if (arg.index() == INDEX_STRING) {
 			auto sv = arg.get<std::string_view>();
 			if (sv.size() > 0 && std::fwrite(sv.data(), 1, sv.size(), file_handle) != sv.size()) {
 				out.push_back(LuaValue());
@@ -419,8 +419,7 @@ void io_output(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 		case INDEX_NIL:
 			out.assign({current_output_file});
 			break;
-		case INDEX_STRING:
-		case INDEX_STRING_VIEW: {
+		case INDEX_STRING: {
 			LuaValue open_args[] = {arg, LuaValue(std::string_view("w"))};
 			LuaValueVector res;
 			io_open(open_args, 2, res);

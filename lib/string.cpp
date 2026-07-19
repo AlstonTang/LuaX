@@ -197,8 +197,6 @@ inline std::string_view get_sv(const LuaValue& v) {
 	switch (v.index()) {
 		case INDEX_STRING:
 			return v.get<std::string_view>();
-		case INDEX_STRING_VIEW:
-			return v.get<std::string_view>();
 		default:
 			return "";
 	}
@@ -206,7 +204,7 @@ inline std::string_view get_sv(const LuaValue& v) {
 
 std::string fast_get_string(const LuaValue& v) {
     size_t idx = v.index();
-    if (idx == INDEX_STRING || idx == INDEX_STRING_VIEW) return std::string(v.get<std::string_view>());
+    if (idx == INDEX_STRING) return std::string(v.get<std::string_view>());
     if (idx == INDEX_DOUBLE || idx == INDEX_INTEGER) {
         char buf[32];
         auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v.get<double>());
@@ -217,7 +215,7 @@ std::string fast_get_string(const LuaValue& v) {
 
 std::string get_string(const LuaValue& v) {
     size_t idx = v.index();
-    if (idx == INDEX_STRING || idx == INDEX_STRING_VIEW) return std::string(v.get<std::string_view>());
+    if (idx == INDEX_STRING) return std::string(v.get<std::string_view>());
     if (idx == INDEX_DOUBLE) {
         char buf[32];
         auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v.get<double>(), std::chars_format::general, 14);
@@ -360,7 +358,7 @@ void string_format(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 
 				if (spec == 's') {
 					if (sub_fmt == "%s") {
-						if (val.index() == INDEX_STRING || val.index() == INDEX_STRING_VIEW) {
+						if (val.index() == INDEX_STRING) {
 							result.append(val.get<std::string_view>());
 						} else {
 							append_to_string(val, result);
@@ -495,10 +493,6 @@ void string_gsub(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 					r_text = repl.get<std::string_view>();
 					is_string_repl = true;
 					break;
-				case INDEX_STRING_VIEW:
-					r_text = repl.get<std::string_view>();
-					is_string_repl = true;
-					break;
 				case INDEX_FUNCTION: {
 					auto* r_func = repl.get<LuaCallable*>();
 					// Function replacement
@@ -511,7 +505,7 @@ void string_gsub(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 					LuaValueVector cb_res;
 					r_func->call(callback_args.data(), callback_args.size(), cb_res);
 					if (!cb_res.empty() && cb_res[0].index() != INDEX_NIL) {
-						if (cb_res[0].index() == INDEX_STRING || cb_res[0].index() == INDEX_STRING_VIEW) {
+						if (cb_res[0].index() == INDEX_STRING) {
 							result.append(cb_res[0].get<std::string_view>());
 						} else {
 							append_to_string(cb_res[0], result);
@@ -529,7 +523,7 @@ void string_gsub(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 						                  : std::string(ms.capture[0].init, ms.capture[0].len);
 					auto val = r_obj->get(key);
 					if (val.index() != INDEX_NIL) {
-						if (val.index() == INDEX_STRING || val.index() == INDEX_STRING_VIEW) {
+						if (val.index() == INDEX_STRING) {
 							result.append(val.get<std::string_view>());
 						} else {
 							append_to_string(val, result);

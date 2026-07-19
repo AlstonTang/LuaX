@@ -16,6 +16,10 @@ static std::atomic<uint64_t> next_layout_version{1};
 LuaObject::LuaObject()
 	: layout_version(next_layout_version.fetch_add(1, std::memory_order_relaxed)), semantic_version(1) {}
 
+LuaObject::~LuaObject() {
+	if (metatable) metatable->release();
+}
+
 const std::string* intern_string_ptr(std::string_view sv);
 
 // ==========================================
@@ -144,8 +148,6 @@ std::string value_to_key_string(const LuaValue& key) {
 	switch (key.index()) {
 		case INDEX_STRING:
 			return std::string(key.get<std::string_view>());
-		case INDEX_STRING_VIEW:
-			return std::string(key.get<std::string_view>());
 		default:
 			return to_cpp_string(key);
 	}
@@ -185,7 +187,7 @@ LuaObject* LuaObject::create(
 		for (const auto& p : props) obj->small_props.push_back({intern_key(p.first), p.second});
 	}
 	obj->array_part.assign(arr.begin(), arr.end());
-	obj->metatable = mt;
+	obj->set_metatable(mt);
 	return obj;
 }
 
@@ -198,9 +200,13 @@ void LuaObject::set(std::string_view key, const LuaValue& value) {
 }
 
 void LuaObject::set_metatable(LuaObject* mt) {
+	if (mt == metatable) return;
+	if (mt) mt->retain();
+	LuaObject* previous = metatable;
 	metatable = mt;
 	note_structural_mutation();
 	invalidate_metamethods();
+	if (previous) previous->release();
 }
 
 const LuaValue& LuaObject::get_metamethod(Metamethod method) {
@@ -547,9 +553,9 @@ LuaValue LuaObject::get_prop(const LuaValue& key) {
 		if (it != properties->end()) return it->second;
 	} else {
 		size_t key_idx = key.index();
-		if (key_idx == INDEX_STRING || key_idx == INDEX_STRING_VIEW) {
+		if (key_idx == INDEX_STRING) {
 			uint64_t target_raw = key.raw_data();
-			if (key_idx == INDEX_STRING_VIEW || (target_raw & 1ULL) == 0) {
+			if ((target_raw & 1ULL) == 0) {
 				const std::string* pooled_ptr = intern_string_ptr(key.get<std::string_view>());
 				target_raw = TAG_STRING | (reinterpret_cast<uint64_t>(pooled_ptr) | 1ULL);
 			}
@@ -588,9 +594,9 @@ LuaValue* LuaObject::find_prop(const LuaValue& key) {
 	}
 	
 	size_t key_idx = key.index();
-	if (key_idx == INDEX_STRING || key_idx == INDEX_STRING_VIEW) {
+	if (key_idx == INDEX_STRING) {
 		uint64_t target_raw = key.raw_data();
-		if (key_idx == INDEX_STRING_VIEW || (target_raw & 1ULL) == 0) {
+		if ((target_raw & 1ULL) == 0) {
 			const std::string* pooled_ptr = intern_string_ptr(key.get<std::string_view>());
 			target_raw = TAG_STRING | (reinterpret_cast<uint64_t>(pooled_ptr) | 1ULL);
 		}
@@ -625,8 +631,8 @@ void LuaObject::set_prop(const LuaValue& key, const LuaValue& value) {
 	LuaValue interned_key = key;
 	size_t key_idx = key.index();
 	uint64_t target_raw = key.raw_data();
-	if (key_idx == INDEX_STRING || key_idx == INDEX_STRING_VIEW) {
-		if (key_idx == INDEX_STRING_VIEW || (target_raw & 1ULL) == 0) {
+	if (key_idx == INDEX_STRING) {
+		if ((target_raw & 1ULL) == 0) {
 			const std::string* pooled_ptr = intern_string_ptr(key.get<std::string_view>());
 			target_raw = TAG_STRING | (reinterpret_cast<uint64_t>(pooled_ptr) | 1ULL);
 		}
@@ -764,7 +770,6 @@ void append_to_string(const LuaValue& value, std::string& out) {
 			break;
 		}
 		case INDEX_STRING: out.append(value.get<std::string_view>()); break;
-		case INDEX_STRING_VIEW: out.append(value.get<std::string_view>()); break;
 		case INDEX_OBJECT: {
 			char buf[32];
 			int len = snprintf(buf, sizeof(buf), "table: %p", (void*)value.get<LuaObject*>());
@@ -796,8 +801,7 @@ std::string get_lua_type_name(const LuaValue& val) {
 		case INDEX_BOOLEAN: return "boolean";
 		case INDEX_DOUBLE:
 		case INDEX_INTEGER: return "number";
-		case INDEX_STRING:
-		case INDEX_STRING_VIEW: return "string";
+		case INDEX_STRING: return "string";
 		case INDEX_OBJECT: return "table";
 		case INDEX_FUNCTION: return "function";
 		case INDEX_CFUNCTION: return "function";
@@ -836,10 +840,9 @@ bool lua_less_than(const LuaValue& a, const LuaValue& b) {
 			}
 			break;
 		case INDEX_STRING:
-		case INDEX_STRING_VIEW:
-			if (b.index() == INDEX_STRING || b.index() == INDEX_STRING_VIEW) {
-				std::string_view sa = (a.index() == INDEX_STRING) ? std::string_view(a.get<std::string_view>()) : a.get<std::string_view>();
-				std::string_view sb = (b.index() == INDEX_STRING) ? std::string_view(b.get<std::string_view>()) : b.get<std::string_view>();
+			if (b.index() == INDEX_STRING) {
+				std::string_view sa = a.get<std::string_view>();
+				std::string_view sb = b.get<std::string_view>();
 				return sa < sb;
 			}
 			break;
@@ -884,10 +887,9 @@ bool lua_less_equals(const LuaValue& a, const LuaValue& b) {
 			}
 			break;
 		case INDEX_STRING:
-		case INDEX_STRING_VIEW:
-			if (b.index() == INDEX_STRING || b.index() == INDEX_STRING_VIEW) {
-				std::string_view sa = (a.index() == INDEX_STRING) ? std::string_view(a.get<std::string_view>()) : a.get<std::string_view>();
-				std::string_view sb = (b.index() == INDEX_STRING) ? std::string_view(b.get<std::string_view>()) : b.get<std::string_view>();
+			if (b.index() == INDEX_STRING) {
+				std::string_view sa = a.get<std::string_view>();
+				std::string_view sb = b.get<std::string_view>();
 				return sa <= sb;
 			}
 			break;
@@ -1094,9 +1096,6 @@ void lua_rawlen(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 		case INDEX_STRING:
 			out.assign({static_cast<double>(v.get<std::string_view>().length())});
 			break;
-		case INDEX_STRING_VIEW:
-			out.assign({static_cast<double>(v.get<std::string_view>().length())});
-			break;
 		case INDEX_OBJECT:
 			out.assign({static_cast<double>(v.get<LuaObject*>()->array_part.size())});
 			break;
@@ -1137,9 +1136,6 @@ void lua_rawequal(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 		case INDEX_STRING:
 			out.assign({a.get<std::string_view>() == b.get<std::string_view>()});
 			return;
-		case INDEX_STRING_VIEW:
-			out.assign({a.get<std::string_view>() == b.get<std::string_view>()});
-			return;
 		case INDEX_OBJECT:
 			out.assign({a.get<LuaObject*>() == b.get<LuaObject*>()});
 			return;
@@ -1167,7 +1163,6 @@ void lua_select(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 	bool is_hash = false;
 	switch (index_val.index()) {
 		case INDEX_STRING: if (index_val.get<std::string_view>() == "#") is_hash = true; break;
-		case INDEX_STRING_VIEW: if (index_val.get<std::string_view>() == "#") is_hash = true; break;
 		default: break;
 	}
 	if (is_hash) {
@@ -1325,9 +1320,8 @@ void lua_tonumber(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 		case INDEX_INTEGER:
 			out.assign({static_cast<double>(val.get<long long>())});
 			return;
-		case INDEX_STRING:
-		case INDEX_STRING_VIEW: {
-			std::string_view s = (val.index() == INDEX_STRING) ? std::string_view(val.get<std::string_view>()) : val.get<std::string_view>();
+		case INDEX_STRING: {
+			std::string_view s = val.get<std::string_view>();
 			if (s.empty()) break;
 
 			double result;
@@ -1350,6 +1344,31 @@ void lua_tonumber(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 // ==========================================
 // Runtime Execution Helpers
 // ==========================================
+
+LuaTask LuaCallable::start(LuaCallContext&, const LuaValue* args, size_t n_args) {
+	try {
+		LuaSmallResults results;
+		call(args, n_args, results);
+		return LuaTask(std::move(results));
+	} catch (...) {
+		return LuaTask(std::current_exception());
+	}
+}
+
+LuaTask lua_call_async(
+	LuaCallContext& context, const LuaValue& callable,
+	const LuaValue* args, size_t n_args) {
+	if (callable.index() == INDEX_FUNCTION) {
+		return callable.get<LuaCallable*>()->start(context, args, n_args);
+	}
+	try {
+		LuaSmallResults results;
+		call_lua_value(callable, args, n_args, results);
+		return LuaTask(std::move(results));
+	} catch (...) {
+		return LuaTask(std::current_exception());
+	}
+}
 
 LuaValue LuaCallable::call0(LuaValueVector& out) {
 	out.clear();
@@ -1465,7 +1484,6 @@ void lua_assert(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 		std::string err_msg = "assertion failed!";
 		switch (msg.index()) {
 			case INDEX_STRING: err_msg = std::string(msg.get<std::string_view>()); break;
-			case INDEX_STRING_VIEW: err_msg = std::string(msg.get<std::string_view>()); break;
 			default: break;
 		}
 		throw std::runtime_error(err_msg);
@@ -1510,7 +1528,6 @@ thread_local size_t _func_ret_buf_depth = 0;
 LuaValueVector& luax_get_ret_buf() {
 	if (_func_ret_buf_depth >= _func_ret_buf_stack.size()) {
 		_func_ret_buf_stack.emplace_back();
-		_func_ret_buf_stack.back().reserve(8);
 	}
 	auto& buf = _func_ret_buf_stack[_func_ret_buf_depth++];
 	buf.clear();

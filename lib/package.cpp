@@ -15,7 +15,6 @@ void package_searchpath(const LuaValue* args, size_t n_args, LuaValueVector& out
 	if (n_args >= 3) {
 		switch (args[2].index()) {
 			case INDEX_STRING: sep = args[2].get<std::string_view>(); break;
-			case INDEX_STRING_VIEW: sep = std::string(args[2].get<std::string_view>()); break;
 			default: break;
 		}
 	}
@@ -23,7 +22,6 @@ void package_searchpath(const LuaValue* args, size_t n_args, LuaValueVector& out
 	if (n_args >= 4) {
 		switch (args[3].index()) {
 			case INDEX_STRING: rep = args[3].get<std::string_view>(); break;
-			case INDEX_STRING_VIEW: rep = std::string(args[3].get<std::string_view>()); break;
 			default: break;
 		}
 	}

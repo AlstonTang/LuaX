@@ -6,6 +6,7 @@ enum class LuaAllocObjectType : unsigned char {
 	Table,
 	String,
 	Callable,
+	ClosureEnvironment,
 	Coroutine,
 	Count
 };
@@ -60,7 +61,9 @@ inline void record_deallocate(Counter& counter) {
 }
 
 inline const char* object_name(std::size_t index) {
-	static constexpr const char* names[] = {"table", "string", "callable", "coroutine"};
+	static constexpr const char* names[] = {
+		"table", "string", "callable", "closure_environment", "coroutine"
+	};
 	return names[index];
 }
 

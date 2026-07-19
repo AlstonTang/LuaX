@@ -334,3 +334,29 @@ ASan/UBSan builds, deterministic native/Lua 5.4 generation comparison, and a Lua
 5.4 differential coroutine fixture. These are instrumentation and acceptance
 gates; the state-machine coroutine, cycle collector, C-module ABI, and slab
 allocator remain separate later packages.
+
+# Call, closure, and result foundation (2026-07-18)
+
+Package 2 replaces the result-vector implementation with `LuaSmallResults`,
+which stores zero through four `LuaValue` results inline and uses pooled overflow
+storage. `LuaValueVector` remains a source-compatible alias. A focused allocator
+test confirms that four results perform no pool allocation and the fifth result
+uses the pool.
+
+The runtime now exposes synchronous-compatible `LuaTask`, `LuaCallContext`,
+`LuaCallable::start`, and `lua_call_async` entry points. Generated generic and
+fixed-arity closure bodies share one `LuaClosureEnvironment`; recursive call
+cells keep their managed `LuaValue` edge in that traceable environment rather
+than capturing a `shared_ptr<LuaValue>` independently in each entry point.
+Metatables are retained by their owning table and released on replacement or
+destruction. The unused `INDEX_STRING_VIEW` and nonfunctional `get_if` paths were
+removed.
+
+The clean self-hosted build, 22 supported integration programs, Lua 5.4
+differential cases, ASan/UBSan, allocation telemetry, and deterministic
+generation all pass. The final benchmark reports a 0.45% non-coroutine
+geometric-mean regression against the recorded medians and a 0.53% regression
+against a live package-1 control, both within the 5% gate. Earlier unpaired runs
+varied as the host CPU power state changed; `--reference-luax` provides the
+authoritative sequential-package comparison without rewriting the historical
+baseline.

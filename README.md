@@ -21,6 +21,8 @@ LuaX is a transpiler that converts Lua 5.4 source code into C++20, allowing you 
 	*   `package`: Basic module loading support.
 *   **C++ Integration**: Generates readable C++ code that uses a custom runtime library (`LuaValue`, `LuaObject`) to emulate Lua's dynamic typing.
 	*	Because the emitted code is C++, it can be much easier to integrate your own custom libraries into this version of Lua.
+	*   Existing `LuaValueVector` callback signatures remain supported. The name now aliases `LuaSmallResults`, with four inline result slots and pooled overflow storage.
+	*   `LuaCallable::start`, `LuaCallContext`, `LuaTask`, and `lua_call_async` provide the resumable call surface; callbacks that only implement synchronous `call(...)` continue to work through the default adapter.
 *   **Standalone Executables**: Compiles your Lua scripts directly into native binaries.
 
 ## Prerequisites
@@ -80,7 +82,7 @@ LuaX works by traversing the Lua AST (Abstract Syntax Tree) and generating equiv
 
 *   **`debug` Library**: Not implemented.
 *   **Dynamic Loading**: `load`, `loadfile`, and `dofile` are not supported because the C++ code is compiled ahead-of-time. Use `require` for static dependencies.
-*   **Garbage Collection**: The runtime uses C++ smart pointers (`std::shared_ptr`) for memory management, which differs from Lua's garbage collector (e.g., reference counting vs. mark-and-sweep). Cycle detection is not currently implemented.
+*   **Garbage Collection**: The runtime currently uses intrusive reference counting and managed closure environments. Cycle collection is not implemented yet, so unreachable reference cycles can remain live until the process exits.
 *   **Speed**: Mostly faster depending on what you are trying to do, but there may be some edge cases where the transpiler/runtime just don't handle it well.
 
 ### Build System Philosophy

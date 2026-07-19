@@ -38,13 +38,6 @@ double get_number(const LuaValue& v) {
 			auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), result);
 			return (ec == std::errc()) ? result : 0.0;
 		}
-		case INDEX_STRING_VIEW: {
-			std::string_view sv = v.get<std::string_view>();
-			if (sv.empty()) return 0.0;
-			double result;
-			auto [ptr, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), result);
-			return (ec == std::errc()) ? result : 0.0;
-		}
 		default:
 			return 0.0;
 	}

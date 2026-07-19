@@ -118,7 +118,6 @@ void os_date(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 	if (n_args >= 1) {
 		switch (args[0].index()) {
 			case INDEX_STRING: format = args[0].get<std::string_view>(); break;
-			case INDEX_STRING_VIEW: format = std::string(args[0].get<std::string_view>()); break;
 			default: break;
 		}
 	}

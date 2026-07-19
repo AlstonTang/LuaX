@@ -489,7 +489,7 @@ register_handler("identifier", function(ctx, node, depth)
 	if decl_info then
 		local cpp_name = decl_info.cpp_name or sanitize_cpp_identifier(node[3])
 		if decl_info.is_ptr then
-			return "(*" .. decl_info.ptr_name .. ")", ctx:get_variable_cpp_type(node[3])
+			return decl_info.ptr_name .. "->get()", ctx:get_variable_cpp_type(node[3])
 		end
 		return cpp_name, ctx:get_variable_cpp_type(node[3])
 	end
@@ -1163,11 +1163,11 @@ register_handler("call_expression", function(ctx, node, depth, opts)
 			if type(decl_info) == "table" and decl_info.is_direct_callable then
 				is_direct_callable = true
 				direct_callable_info = decl_info
-				translated_func_access = sanitize_cpp_identifier(func_node[3])
+				translated_func_access = decl_info.cpp_name or sanitize_cpp_identifier(func_node[3])
 			elseif type(decl_info) == "table" and decl_info.is_ptr then
-				translated_func_access = "(*" .. decl_info.ptr_name .. ")"
+				translated_func_access = decl_info.ptr_name .. "->get()"
 			else
-				translated_func_access = sanitize_cpp_identifier(func_node[3])
+				translated_func_access = decl_info.cpp_name or sanitize_cpp_identifier(func_node[3])
 			end
 		elseif func_node[3] == "insert" and ctx:is_declared("table") then
 			local func_cache_var = ctx:get_string_cache(func_node[3])
@@ -1695,11 +1695,156 @@ end)
 -- Function Declaration Handlers
 --------------------------------------------------------------------------------
 
-local function translate_function_body(ctx, node, depth, native_signature)
-	ctx:capture_start()
+local function copy_name_set(source)
+	local copy = {}
+	for name, value in pairs(source or empty_table) do copy[name] = value end
+	return copy
+end
 
+local function collect_captured_names(node, scope, found, shadowed)
+	local function collect_block(block, inherited_shadowed)
+		local block_shadowed = copy_name_set(inherited_shadowed)
+		for _, statement in ipairs(block[5] or empty_table) do
+			if statement[1] == "local_declaration" then
+				-- Lua initializers are evaluated before the new local bindings enter scope.
+				local variables = statement[5][1]
+				local expressions = statement[5][2]
+				if expressions then collect_captured_names(expressions, scope, found, block_shadowed) end
+				for _, variable in ipairs(variables[5] or empty_table) do
+					if variable[1] == "identifier" then block_shadowed[variable[3]] = true end
+				end
+			elseif statement[1] == "function_declaration" and statement:meta().is_local then
+				-- A local function's binding is visible in its own body.
+				if statement[3] then block_shadowed[statement[3]] = true end
+				collect_captured_names(statement, scope, found, block_shadowed)
+			else
+				collect_captured_names(statement, scope, found, block_shadowed)
+			end
+		end
+		return block_shadowed
+	end
+
+	if type(node) ~= "table" then return end
+	local tag = node[1]
+	if tag == "identifier" then
+		if node[3] ~= "_" and scope[node[3]] and not shadowed[node[3]] then found[node[3]] = true end
+		return
+	elseif tag == "block" or tag == "Root" then
+		collect_block(node, shadowed)
+		return
+	elseif tag == "local_declaration" then
+		local expressions = node[5][2]
+		if expressions then collect_captured_names(expressions, scope, found, shadowed) end
+		return
+	elseif tag == "function_declaration" or tag == "function_expression" or tag == "method_declaration" then
+		local nested_shadowed = copy_name_set(shadowed)
+		if tag == "method_declaration" or node.is_method then nested_shadowed.self = true end
+		local params = node[5] and node[5][1]
+		for _, param in ipairs(params and params[5] or empty_table) do
+			if param[1] == "identifier" then nested_shadowed[param[3]] = true end
+		end
+		if tag == "function_declaration" and node:meta().is_local and node[3] then
+			nested_shadowed[node[3]] = true
+		end
+		local body = node[5] and node[5][2]
+		if body then collect_captured_names(body, scope, found, nested_shadowed) end
+		return
+	elseif tag == "for_numeric_statement" then
+		local children = node[5] or empty_table
+		for index = 2, #children - 1 do collect_captured_names(children[index], scope, found, shadowed) end
+		local loop_shadowed = copy_name_set(shadowed)
+		if children[1] and children[1][3] then loop_shadowed[children[1][3]] = true end
+		if children[#children] then collect_captured_names(children[#children], scope, found, loop_shadowed) end
+		return
+	elseif tag == "for_generic_statement" then
+		local children = node[5] or empty_table
+		collect_captured_names(children[2], scope, found, shadowed)
+		local loop_shadowed = copy_name_set(shadowed)
+		for _, variable in ipairs(children[1] and children[1][5] or empty_table) do
+			if variable[1] == "identifier" then loop_shadowed[variable[3]] = true end
+		end
+		collect_captured_names(children[3], scope, found, loop_shadowed)
+		return
+	elseif tag == "repeat_until_statement" then
+		local body = node[5] and node[5][1]
+		local condition = node[5] and node[5][2]
+		local repeat_shadowed = body and collect_block(body, shadowed) or shadowed
+		if condition then collect_captured_names(condition, scope, found, repeat_shadowed) end
+		return
+	end
+	for _, child in ipairs(node[5] or empty_table) do collect_captured_names(child, scope, found, shadowed) end
+end
+
+local function copy_declaration_info(info)
+	local copy = {}
+	for key, value in pairs(info or empty_table) do copy[key] = value end
+	return copy
+end
+
+local function translate_function_body(ctx, node, depth, native_signature)
 	local params_node = node[5][1]
 	local body_node = node[5][2]
+	local outer_scope = ctx:save_scope()
+	local captured = {}
+	local shadowed = {}
+	if node[1] == "method_declaration" or node.is_method then shadowed.self = true end
+	for _, param_node in ipairs(params_node[5] or empty_table) do
+		if param_node[1] == "identifier" then shadowed[param_node[3]] = true end
+	end
+	collect_captured_names(body_node, outer_scope, captured, shadowed)
+	local captured_names = {}
+	for name in pairs(captured) do captured_names[#captured_names + 1] = name end
+	table.sort(captured_names)
+
+	local environment_name = nil
+	local direct_capture_names = {}
+	local closure_scope = ctx:save_scope()
+	if #captured_names > 0 then
+		environment_name = "closure_env_" .. ctx:get_unique_id()
+		local initializers = {}
+		local environment_index = 0
+		for _, name in ipairs(captured_names) do
+			local declaration = outer_scope[name]
+			local cpp_name = declaration.cpp_name or sanitize_cpp_identifier(name)
+			local initial = cpp_name
+			if declaration.is_direct_callable then
+				direct_capture_names[#direct_capture_names + 1] = cpp_name
+				-- A nested closure can be emitted while the fixed-arity companion of
+				-- an outer direct callable is still being defined. Capture the already
+				-- available variadic entry point and deliberately use that adapter in
+				-- the nested body; the outer scope retains its specialized fast path.
+				local mapped = copy_declaration_info(declaration)
+				mapped.has_specialized = false
+				mapped.specialized_name = nil
+				closure_scope[name] = mapped
+			elseif declaration.is_ptr then
+				initial = declaration.ptr_name
+				initializers[#initializers + 1] = initial
+				local mapped = copy_declaration_info(declaration)
+				local access = "std::get<" .. environment_index .. ">(" .. environment_name .. "->values)"
+				mapped.cpp_name = access
+				mapped.ptr_name = access
+				closure_scope[name] = mapped
+				environment_index = environment_index + 1
+			else
+				initializers[#initializers + 1] = initial
+				local mapped = copy_declaration_info(declaration)
+				local access = "std::get<" .. environment_index .. ">(" .. environment_name .. "->values)"
+				mapped.cpp_name = access
+				closure_scope[name] = mapped
+				environment_index = environment_index + 1
+			end
+		end
+		if #initializers > 0 then
+			ctx:add_statement("auto " .. environment_name .. " = make_lua_closure_environment(" ..
+				table.concat(initializers, ", ") .. ");\n")
+		else
+			environment_name = nil
+		end
+	end
+
+	ctx:restore_scope(closure_scope)
+	ctx:capture_start()
 	
 	local prev_param_count = ctx.current_function_fixed_params_count
 	ctx.current_function_fixed_params_count = 0
@@ -1758,7 +1903,11 @@ local function translate_function_body(ctx, node, depth, native_signature)
 	local combined_body = body_code .. body_stmts
 	local has_terminal_return = combined_body:match("return[^;]*;%s*$")
 	
-	local var_lambda = "[=](const LuaValue* args, size_t n_args, LuaValueVector& out_result) mutable -> void {\n" .. buffer_decl .. params_extraction .. combined_body
+	local capture_values = {}
+	if environment_name then capture_values[#capture_values + 1] = environment_name end
+	for _, name in ipairs(direct_capture_names) do capture_values[#capture_values + 1] = name end
+	local capture_clause = "[" .. table.concat(capture_values, ", ") .. "]"
+	local var_lambda = capture_clause .. "(const LuaValue* args, size_t n_args, LuaValueVector& out_result) mutable -> void {\n" .. buffer_decl .. params_extraction .. combined_body
 	if not has_terminal_return then
 		var_lambda = var_lambda .. "\n    out_result.clear();"
 	end
@@ -1809,7 +1958,7 @@ local function translate_function_body(ctx, node, depth, native_signature)
 		end
 		
 		local spec_return_type = native_signature and native_signature.return_type or "LuaValue"
-		spec_lambda = "[=](" .. spec_params_list .. ") mutable -> " .. spec_return_type .. " {\n" ..
+		spec_lambda = capture_clause .. "(" .. spec_params_list .. ") mutable -> " .. spec_return_type .. " {\n" ..
 					spec_buffer_decl .. spec_params_extraction .. 
 					spec_combined .. 
 					terminal_return .. "}"
@@ -1819,7 +1968,7 @@ local function translate_function_body(ctx, node, depth, native_signature)
 	ctx.specialized_return_mode = saved_specialized_mode
 	ctx.specialized_return_type = saved_specialized_return_type
 	ctx.current_return_stmt = saved_return_stmt
-	ctx:restore_scope(saved_scope)
+	ctx:restore_scope(outer_scope)
 	ctx.current_function_fixed_params_count = prev_param_count
 	
 	return var_lambda, spec_lambda, arity
@@ -1845,6 +1994,7 @@ register_handler("function_declaration", function(ctx, node, depth)
 		ptr_name = func_name .. "_ptr_" .. ctx:get_unique_id()
 		local sanitized_var_name = sanitize_cpp_identifier(func_name)
 		ctx:declare_variable(sanitized_var_name, { is_ptr = true, ptr_name = ptr_name })
+		ctx:add_statement("auto " .. ptr_name .. " = make_lua_intrusive<LuaRecursiveCallCell>();\n")
 	end
 	
 	local native_signature = is_non_escaping and ctx.function_signatures and ctx.function_signatures[func_name] or nil
@@ -1884,9 +2034,8 @@ register_handler("function_declaration", function(ctx, node, depth)
 		local prev_stmts = ctx:flush_statements()
 		if is_local then
 			local var_name = sanitize_cpp_identifier(func_name)
-			return prev_stmts .. "auto " .. ptr_name .. " = std::make_shared<LuaValue>();\n" ..
-				"*" .. ptr_name .. " = " .. callable_expr .. ";\n" ..
-				"LuaValue " .. var_name .. " = *" .. ptr_name .. ";\n"
+			return prev_stmts .. "LuaValue " .. var_name .. " = " .. callable_expr .. ";\n" ..
+				ptr_name .. "->callable = " .. var_name .. ";\n"
 		else
 			return prev_stmts .. "_G->set(\"" .. func_name .. "\", " .. callable_expr .. ");\n"
 		end
@@ -2472,7 +2621,10 @@ local function analyze_overrides(ast, ctx)
 		elseif tag == "local_declaration" then
 			local var_list = node[5][1][5]
 			local expr_list = node[5][2] and node[5][2][5] or {}
-			for _, expr in ipairs(expr_list) do record_call(expr, current_var_types) end
+			for _, expr in ipairs(expr_list) do
+				record_call(expr, current_var_types)
+				mark_if_escaping(expr)
+			end
 			for i, var_node in ipairs(var_list) do
 				local name = var_node[3]
 				local init = expr_list[i]
@@ -2511,7 +2663,10 @@ local function analyze_overrides(ast, ctx)
 		elseif tag == "assignment" then
 			local var_list = node[5][1][5]
 			local expr_list = node[5][2][5]
-			for _, expr in ipairs(expr_list) do record_call(expr, current_var_types) end
+			for _, expr in ipairs(expr_list) do
+				record_call(expr, current_var_types)
+				mark_if_escaping(expr)
+			end
 			for i, var_node in ipairs(var_list) do
 				if var_node[1] == "member_expression" then
 					local base = var_node[5] and var_node[5][1]
@@ -2971,7 +3126,7 @@ function CppTranslator:translate_recursive(ast_root, file_name, for_header, curr
 			return header .. "\n// Main script header\n", ctx
 		else
 			local global_cache_decls, local_cache_decls = emit_cache_declarations(ctx)
-			local buffer_decl = "    LuaValueVector out_result; out_result.reserve(8);\n    LuaRetBufGuard _ret_buf_guard; LuaValueVector& _func_ret_buf = _ret_buf_guard.buf;\n"
+			local buffer_decl = "    LuaValueVector out_result;\n    LuaRetBufGuard _ret_buf_guard; LuaValueVector& _func_ret_buf = _ret_buf_guard.buf;\n"
 			local main_function_start = "int main(int argc, char* argv[]) {\n" ..
 										"init_G(argc, argv);\n" .. local_cache_decls .. buffer_decl
 			local main_function_end = "\n    goto luax_main_exit;\nluax_main_exit:\n    luax_cleanup();\n    return 0;\n}"
@@ -3025,7 +3180,7 @@ function CppTranslator:translate_recursive(ast_root, file_name, for_header, curr
 			end
 			
 			local global_cache_decls, local_cache_decls = emit_cache_declarations(ctx)
-			local buffer_decl = "    LuaValueVector out_result; out_result.reserve(8);\n    LuaRetBufGuard _ret_buf_guard; LuaValueVector& _func_ret_buf = _ret_buf_guard.buf;\n"
+			local buffer_decl = "    LuaValueVector out_result;\n    LuaRetBufGuard _ret_buf_guard; LuaValueVector& _func_ret_buf = _ret_buf_guard.buf;\n"
 			local load_function_definition = "LuaValueVector load() {\n" .. local_cache_decls .. buffer_decl .. load_function_body .. "}\n"
 			return header .. cpp_header .. global_cache_decls .. global_var_definitions .. namespace_start .. load_function_definition .. namespace_end, ctx
 		end
