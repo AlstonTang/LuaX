@@ -3,17 +3,19 @@
 
 thread_local LuaCoroutine* current_coroutine = nullptr;
 
-// Internal exception used to safely unwind the C++ stack 
-// if the coroutine is garbage-collected while suspended.
-struct CoroutineTerminated : public std::exception {};
-
 LuaCoroutine::LuaCoroutine(LuaCallable* f) : func(f) {
 	if (func) func->retain();
+#if !defined(__linux__)
 	// Start the persistent worker thread
 	worker = std::thread(&LuaCoroutine::run, this);
+#endif
 }
 
 LuaCoroutine::~LuaCoroutine() {
+#if defined(__linux__)
+	// Destroy the suspended state-machine frame before releasing its callable.
+	root_task = LuaTask{};
+#else
 	// Signal the worker thread to terminate and wake it up
 	{
 		std::lock_guard<std::mutex> lock(mtx);
@@ -25,8 +27,27 @@ LuaCoroutine::~LuaCoroutine() {
 	if (worker.joinable()) {
 		worker.join();
 	}
+#endif
 	if (func) func->release();
 }
+
+void LuaCoroutine::trace(
+	LuaClosureEnvironment::TraceVisitor visitor, void* context) const {
+	if (!visitor) return;
+	if (func) {
+		LuaValue function(func);
+		visitor(function, context);
+		func->trace(visitor, context);
+	}
+#if defined(__linux__)
+	root_task.trace(visitor, context);
+#endif
+}
+
+#if !defined(__linux__)
+// Internal exception used to safely unwind the C++ stack if a coroutine is
+// garbage-collected while its fallback worker is suspended.
+struct CoroutineTerminated : public std::exception {};
 
 void LuaCoroutine::run() {
 	while (true) {
@@ -195,6 +216,66 @@ void LuaCoroutine::yield(const LuaValue* yield_args, size_t n_args, LuaValueVect
 	out = self->args; 
 	self->results.clear(); // Safely clear old yield results
 }
+#else
+namespace {
+struct CurrentCoroutineScope {
+	LuaCoroutine* previous;
+	explicit CurrentCoroutineScope(LuaCoroutine* value)
+		: previous(current_coroutine) { current_coroutine = value; }
+	~CurrentCoroutineScope() { current_coroutine = previous; }
+};
+}
+
+void LuaCoroutine::resume(
+	const LuaValue* resume_args, size_t n_resume_args, LuaValueVector& out) {
+	if (status == Status::DEAD) {
+		out.assign({LuaValue(false), LuaValue(std::string_view("cannot resume dead coroutine"))});
+		return;
+	}
+
+	try {
+		status = Status::RUNNING;
+		CurrentCoroutineScope scope(this);
+		if (!started) {
+			started = true;
+			root_task = func->start(call_context, resume_args, n_resume_args);
+			if (!root_task.done()) root_task.resume();
+		} else {
+			root_task.resume(resume_args, n_resume_args);
+		}
+
+		out.clear();
+		out.push_back(LuaValue(true));
+		if (root_task.yielded()) {
+			const auto& yielded = root_task.yielded_results();
+			out.insert(out.end(), yielded.begin(), yielded.end());
+			status = Status::SUSPENDED;
+			return;
+		}
+
+		if (!root_task.done()) {
+			throw std::runtime_error("coroutine suspended without yielding");
+		}
+		root_task.rethrow_if_failed();
+		auto completed = root_task.take_results();
+		out.insert(out.end(), completed.begin(), completed.end());
+		status = Status::DEAD;
+	} catch (const std::exception& error) {
+		status = Status::DEAD;
+		out.assign({LuaValue(false), LuaValue(std::string(error.what()))});
+	} catch (...) {
+		status = Status::DEAD;
+		out.assign({LuaValue(false), LuaValue(std::string_view("unknown error"))});
+	}
+}
+
+void LuaCoroutine::yield(const LuaValue*, size_t, LuaValueVector&) {
+	if (!current_coroutine) {
+		throw std::runtime_error("attempt to yield from outside a coroutine");
+	}
+	throw std::runtime_error("attempt to yield across a C-call boundary");
+}
+#endif
 
 // --- Bindings ---
 
@@ -233,9 +314,10 @@ void coroutine_yield(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 void coroutine_status(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 	if (n_args > 0) {
 		switch (args[0].index()) {
-			case INDEX_COROUTINE: {
+		case INDEX_COROUTINE: {
 				auto co = args[0].get<LuaCoroutine*>();
-				const char* s = (co->status == LuaCoroutine::Status::DEAD) ? "dead" : "suspended";
+				const char* s = co == current_coroutine ? "running" :
+					(co->status == LuaCoroutine::Status::DEAD ? "dead" : "suspended");
 				out.push_back(LuaValue(std::string_view(s)));
 				return;
 			}
@@ -247,7 +329,8 @@ void coroutine_status(const LuaValue* args, size_t n_args, LuaValueVector& out) 
 }
 
 void coroutine_running(const LuaValue*, size_t, LuaValueVector& out) {
-	out.assign({ LuaValue(), (current_coroutine == nullptr) });
+	if (current_coroutine) out.assign({LuaValue(current_coroutine), LuaValue(false)});
+	else out.assign({LuaValue(), LuaValue(true)});
 }
 
 void coroutine_wrap(const LuaValue* args, size_t n_args, LuaValueVector& out) {

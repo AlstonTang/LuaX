@@ -111,6 +111,17 @@ function TranslatorContext:restore_scope(saved)
 	self.declared_variables = saved
 end
 
+function TranslatorContext:save_frame_roots()
+	if not self.frame_root_names then return nil end
+	local saved = {}
+	for name in pairs(self.frame_root_names) do saved[name] = true end
+	return saved
+end
+
+function TranslatorContext:restore_frame_roots(saved)
+	if saved then self.frame_root_names = saved end
+end
+
 function TranslatorContext:get_cpp_name(lua_name)
 	if lua_name == "_" then
 		return self.current_underscore_name or "_"
@@ -133,6 +144,9 @@ function TranslatorContext:declare_variable(name, info)
 		local t = info or {}
 		t.cpp_name = final_cpp_name
 		self.declared_variables[name] = t
+	end
+	if name ~= "_" and self.collect_frame_roots and self.frame_root_names then
+		self.frame_root_names[name] = true
 	end
 	return final_cpp_name
 end
@@ -208,6 +222,29 @@ function TranslatorContext:get_variable_cpp_type(name)
 		return info.cpp_type
 	end
 	return "LuaValue"
+end
+
+function TranslatorContext:frame_snapshot_code()
+	if not self.async_mode then return "" end
+	return "_frame_snapshot.clear();\n"
+end
+
+function TranslatorContext:frame_root_guard_code(name, expression)
+	if not self.async_mode or name == "_" then return "" end
+	local info = self.declared_variables[name]
+	if type(info) ~= "table" or info.is_direct_callable or
+		self:get_variable_cpp_type(name) ~= "LuaValue" then
+		return ""
+	end
+	local value = expression or (info.is_ptr and (info.ptr_name .. "->callable") or
+		(info.cpp_name or sanitize_cpp_identifier(name)))
+	return self:frame_root_value_guard_code(value)
+end
+
+function TranslatorContext:frame_root_value_guard_code(expression)
+	if not self.async_mode then return "" end
+	return "LuaFrameRootRegistration _frame_root_" .. self:get_unique_id() ..
+		"(_task_promise, " .. expression .. ");\n"
 end
 
 function TranslatorContext:add_required_module(module_name)
@@ -424,6 +461,10 @@ local function translate_assignment_target(ctx, var_node, value_code, depth)
 		local member_node = var_node[5][2]
 		local translated_base = translate_node(ctx, base_node, depth + 1)
 		local member_name = member_node[3]
+		if ctx.async_mode and var_node:meta().resumable_access then
+			return ctx:frame_snapshot_code() .. ctx:use_ret_buf() .. " = co_await lua_set_member_async(_call_context, " ..
+				translated_base .. ", " .. ctx:get_string_expr(member_name) .. ", " .. value_code .. ");\n"
+		end
 		local member_cache = ctx:get_member_access_cache(member_name)
 		return member_cache .. ".set(" .. translated_base .. ", " .. value_code .. ");\n"
 	elseif var_node[1] == "table_index_expression" then
@@ -431,6 +472,10 @@ local function translate_assignment_target(ctx, var_node, value_code, depth)
 		local index_node = var_node[5][2]
 		local translated_base = translate_node(ctx, base_node, depth + 1)
 		local translated_index = translate_node(ctx, index_node, depth + 1)
+		if ctx.async_mode and var_node:meta().resumable_access then
+			return ctx:frame_snapshot_code() .. ctx:use_ret_buf() .. " = co_await lua_set_member_async(_call_context, " ..
+				translated_base .. ", " .. translated_index .. ", " .. value_code .. ");\n"
+		end
 		local access_cache = ctx:get_dynamic_access_cache()
 		return access_cache .. ".set(" .. translated_base .. ", " .. translated_index .. ", " .. value_code .. ");\n"
 	else
@@ -530,10 +575,12 @@ register_handler("block", function(ctx, node, depth, opts)
 	if not (opts and opts.no_braces) then table.insert(parts, "{\n") end
 	
 	local saved_scope = ctx:save_scope()
+	local saved_frame_roots = ctx:save_frame_roots()
 	for _, child in ipairs(node[5] or empty_table) do
 		table.insert(parts, translate_node(ctx, child, depth + 1))
 	end
 	ctx:restore_scope(saved_scope)
+	ctx:restore_frame_roots(saved_frame_roots)
 	
 	if not (opts and opts.no_braces) then table.insert(parts, "}\n") end
 	return table.concat(parts)
@@ -573,6 +620,24 @@ register_handler("binary_expression", function(ctx, node, depth)
 		ctx:add_statement("}\n")
 		
 		return temp_var
+	end
+
+	if ctx.async_mode and node:meta().resumable_operation then
+		local operation_names = {
+			["+"]="Add", ["-"]="Sub", ["*"]="Mul", ["/"]="Div", ["//"]="IDiv",
+			["%"]="Mod", ["^"]="Pow", [".."]="Concat", ["=="]="Eq", ["~="]="Ne",
+			["<"]="Lt", [">"]="Gt", ["<="]="Le", [">="]="Ge",
+		}
+		local left = translate_node(ctx, node[5][1], depth + 1)
+		local right = translate_node(ctx, node[5][2], depth + 1)
+		local temp = "operation_res_" .. ctx:get_unique_id()
+		ctx:add_statement(ctx:frame_snapshot_code())
+		ctx:add_statement(ctx:use_ret_buf() .. " = co_await lua_binary_operation_async(_call_context, " ..
+			"LuaAsyncBinaryOp::" .. operation_names[operator] .. ", " .. left .. ", " .. right .. ");\n")
+		ctx:add_statement("LuaValue " .. temp .. " = get_return_value(" .. ctx:use_ret_buf() .. ", 0);\n")
+		local comparisons = { ["=="]=true, ["~="]=true, ["<"]=true, [">"]=true, ["<="]=true, [">="]=true }
+		if comparisons[operator] then return "is_lua_truthy(" .. temp .. ")", "bool" end
+		return temp, "LuaValue"
 	end
 
 	if node[5][1][1] == "number" and node[5][2][1] == "number" then
@@ -726,6 +791,16 @@ end)
 register_handler("unary_expression", function(ctx, node, depth)
 	local operator = node[2]
 	local translated_operand, op_type = translate_typed_node(ctx, node[5][1], depth + 1)
+	if ctx.async_mode and node:meta().resumable_operation then
+		local operation = operator == "-" and "Neg" or "Len"
+		local temp = "unary_res_" .. ctx:get_unique_id()
+		ctx:add_statement(ctx:frame_snapshot_code())
+		ctx:add_statement(ctx:use_ret_buf() .. " = co_await lua_unary_operation_async(_call_context, " ..
+			"LuaAsyncUnaryOp::" .. operation .. ", " .. translated_operand .. ");\n")
+		ctx:add_statement("LuaValue " .. temp .. " = get_return_value(" .. ctx:use_ret_buf() .. ", 0);\n")
+		if operator == "#" then return "get_long_long(" .. temp .. ")", "long long" end
+		return temp, "LuaValue"
+	end
 	
 	if operator == "-" then
 		if op_type == "long long" then return "lua_int_neg(" .. translated_operand .. ")", op_type end
@@ -760,6 +835,14 @@ register_handler("member_expression", function(ctx, node, depth)
 	local base_code, base_type = translate_typed_node(ctx, base_node, depth + 1)
 	local member_name = member_node[3]
 	local member_expr = ctx:get_string_expr(member_name)
+	if ctx.async_mode and node:meta().resumable_access then
+		local temp = "member_res_" .. ctx:get_unique_id()
+		ctx:add_statement(ctx:frame_snapshot_code())
+		ctx:add_statement(ctx:use_ret_buf() .. " = co_await lua_get_member_async(_call_context, " ..
+			base_code .. ", " .. member_expr .. ");\n")
+		ctx:add_statement("LuaValue " .. temp .. " = get_return_value(" .. ctx:use_ret_buf() .. ", 0);\n")
+		return temp, "LuaValue"
+	end
 	if base_type == "LuaObject*" then
 		local slots = base_node[1] == "identifier" and ctx.table_field_slots and ctx.table_field_slots[base_node[3]]
 		local slot = slots and slots[member_name]
@@ -798,6 +881,14 @@ register_handler("table_index_expression", function(ctx, node, depth)
 	local index_node = node[5][2]
 	local translated_base = translate_node(ctx, base_node, depth + 1)
 	local translated_index = translate_node(ctx, index_node, depth + 1)
+	if ctx.async_mode and node:meta().resumable_access then
+		local temp = "index_res_" .. ctx:get_unique_id()
+		ctx:add_statement(ctx:frame_snapshot_code())
+		ctx:add_statement(ctx:use_ret_buf() .. " = co_await lua_get_member_async(_call_context, " ..
+			translated_base .. ", " .. translated_index .. ");\n")
+		ctx:add_statement("LuaValue " .. temp .. " = get_return_value(" .. ctx:use_ret_buf() .. ", 0);\n")
+		return temp
+	end
 	local cache = ctx:get_dynamic_access_cache()
 	return cache .. ".get(" .. translated_base .. ", " .. translated_index .. ")"
 end)
@@ -1177,7 +1268,47 @@ register_handler("call_expression", function(ctx, node, depth, opts)
 			translated_func_access = "_G->get(" .. func_cache_var .. ")"
 		end
 	else
-		translated_func_access = translate_node(ctx, func_node, depth + 1)
+		if ctx.async_mode and node:meta().resumable_call and func_node[1] == "member_expression" then
+			local call_base = translate_node(ctx, func_node[5][1], depth + 1)
+			local call_key = ctx:get_string_expr(func_node[5][2][3])
+			local lookup_temp = "async_lookup_" .. ctx:get_unique_id()
+			ctx:add_statement(ctx:frame_snapshot_code())
+			ctx:add_statement(ctx:use_ret_buf() .. " = co_await lua_get_member_async(_call_context, " ..
+				call_base .. ", " .. call_key .. ");\n")
+			ctx:add_statement("LuaValue " .. lookup_temp .. " = get_return_value(" .. ctx:use_ret_buf() .. ", 0);\n")
+			translated_func_access = lookup_temp
+		else
+			translated_func_access = translate_node(ctx, func_node, depth + 1)
+		end
+	end
+
+	-- A resumable call owns its argument values in the child frame before the
+	-- parent can suspend. All result counts share the same small frame-local
+	-- buffer, so the common zero-to-four-result path remains allocation-free.
+	if ctx.async_mode and node:meta().resumable_call then
+		local callable_temp = "async_callable_" .. ctx:get_unique_id()
+		ctx:add_statement("LuaValue " .. callable_temp .. " = " .. translated_func_access .. ";\n")
+		ctx:add_statement(ctx:frame_snapshot_code())
+		ctx:add_statement("_frame_snapshot.push_back(" .. callable_temp .. ");\n")
+		if is_vector then
+			ctx:add_statement("for (const auto& _root : " .. args_code .. ") _frame_snapshot.push_back(_root);\n")
+			ctx:add_statement(ctx:use_ret_buf() .. " = co_await lua_call_async(_call_context, " ..
+				callable_temp .. ", " .. args_code .. ".data(), " .. args_code .. ".size());\n")
+		elseif args_code == "" then
+			ctx:add_statement(ctx:use_ret_buf() .. " = co_await lua_call_async(_call_context, " ..
+				callable_temp .. ", nullptr, 0);\n")
+		else
+			local args_arr = "async_args_" .. ctx:get_unique_id()
+			ctx:add_statement("const LuaValue " .. args_arr .. "[] = {" .. args_code .. "};\n")
+			ctx:add_statement("for (const auto& _root : " .. args_arr .. ") _frame_snapshot.push_back(_root);\n")
+			ctx:add_statement(ctx:use_ret_buf() .. " = co_await lua_call_async(_call_context, " ..
+				callable_temp .. ", " .. args_arr .. ", " .. num_args .. ");\n")
+		end
+		if opts.discard then return "" end
+		if opts.multiret then return ctx:use_ret_buf() end
+		local temp_var = "call_res_" .. ctx:get_unique_id()
+		ctx:add_statement("LuaValue " .. temp_var .. " = get_return_value(" .. ctx:use_ret_buf() .. ", 0);\n")
+		return temp_var
 	end
 	
 	-- Direct callable path: call the auto lambda directly without virtual dispatch
@@ -1421,6 +1552,34 @@ register_handler("method_call_expression", function(ctx, node, depth, opts)
 	local method_lookup = method_cache .. ".get(" .. base_code .. ")"
 	
 	local args_code, is_vector, num_args = build_args_code(ctx, node, 3, depth, base_code)
+	if ctx.async_mode and node:meta().resumable_call then
+		local callable_temp = "async_method_" .. ctx:get_unique_id()
+		ctx:add_statement(ctx:frame_snapshot_code())
+		ctx:add_statement(ctx:use_ret_buf() .. " = co_await lua_get_member_async(_call_context, " ..
+			base_code .. ", " .. ctx:get_string_expr(method_name) .. ");\n")
+		ctx:add_statement("LuaValue " .. callable_temp .. " = get_return_value(" .. ctx:use_ret_buf() .. ", 0);\n")
+		ctx:add_statement(ctx:frame_snapshot_code())
+		ctx:add_statement("_frame_snapshot.push_back(" .. callable_temp .. ");\n")
+		if is_vector then
+			ctx:add_statement("for (const auto& _root : " .. args_code .. ") _frame_snapshot.push_back(_root);\n")
+			ctx:add_statement(ctx:use_ret_buf() .. " = co_await lua_call_async(_call_context, " ..
+				callable_temp .. ", " .. args_code .. ".data(), " .. args_code .. ".size());\n")
+		elseif args_code == "" then
+			ctx:add_statement(ctx:use_ret_buf() .. " = co_await lua_call_async(_call_context, " ..
+				callable_temp .. ", nullptr, 0);\n")
+		else
+			local args_arr = "async_method_args_" .. ctx:get_unique_id()
+			ctx:add_statement("const LuaValue " .. args_arr .. "[] = {" .. args_code .. "};\n")
+			ctx:add_statement("for (const auto& _root : " .. args_arr .. ") _frame_snapshot.push_back(_root);\n")
+			ctx:add_statement(ctx:use_ret_buf() .. " = co_await lua_call_async(_call_context, " ..
+				callable_temp .. ", " .. args_arr .. ", " .. num_args .. ");\n")
+		end
+		if opts.discard then return "" end
+		if opts.multiret then return ctx:use_ret_buf() end
+		local temp_var = "mcall_res_" .. ctx:get_unique_id()
+		ctx:add_statement("LuaValue " .. temp_var .. " = get_return_value(" .. ctx:use_ret_buf() .. ", 0);\n")
+		return temp_var
+	end
 	
 	if not opts.multiret and not is_vector and num_args <= 3 then
 		local call_expr
@@ -1509,6 +1668,7 @@ register_handler("local_declaration", function(ctx, node, depth)
 			cpp_code = cpp_code .. stmts
 			cpp_code = cpp_code .. cpp_type .. " " .. var_name .. " = " .. val .. ";\n"
 			ctx:declare_variable(var_name_lua, cpp_type)
+			cpp_code = cpp_code .. ctx:frame_root_guard_code(var_name_lua)
 			return cpp_code
 		elseif expr_node[1] == "table_constructor" then
 			local val, tp = translate_typed_node(ctx, expr_node, depth + 1)
@@ -1522,15 +1682,18 @@ register_handler("local_declaration", function(ctx, node, depth)
 				cpp_code = cpp_code .. "LuaValue " .. owner_name .. " = " .. init_expr .. ";\n"
 				cpp_code = cpp_code .. "LuaObject* " .. var_name .. " = get_object(" .. owner_name .. ");\n"
 				ctx:declare_variable(var_node[3], "LuaObject*")
+				cpp_code = cpp_code .. ctx:frame_root_value_guard_code(owner_name)
 				return cpp_code
 			elseif init_expr and not stmts:find(";\n.", 1, true) then
 				cpp_code = cpp_code .. "LuaValue " .. var_name .. " = " .. init_expr .. ";\n"
 				ctx:declare_variable(var_node[3], "LuaValue")
+				cpp_code = cpp_code .. ctx:frame_root_guard_code(var_node[3])
 				return cpp_code
 			else
 				cpp_code = cpp_code .. stmts
 				cpp_code = cpp_code .. "LuaValue " .. var_name .. " = " .. val .. ";\n"
 				ctx:declare_variable(var_node[3], "LuaValue")
+				cpp_code = cpp_code .. ctx:frame_root_guard_code(var_node[3])
 				return cpp_code
 			end
 		end
@@ -1597,6 +1760,7 @@ register_handler("local_declaration", function(ctx, node, depth)
 		
 		cpp_code = cpp_code .. cpp_type .. " " .. var_name .. " = " .. initial_value_code .. ";\n"
 		ctx:declare_variable(var_node[3], cpp_type)
+		cpp_code = cpp_code .. ctx:frame_root_guard_code(var_node[3])
 	end
 	
 	return cpp_code
@@ -1784,6 +1948,9 @@ end
 local function translate_function_body(ctx, node, depth, native_signature)
 	local params_node = node[5][1]
 	local body_node = node[5][2]
+	local is_resumable = node:meta().resumable and true or false
+	local saved_frame_root_names = ctx.frame_root_names
+	local saved_collect_frame_roots = ctx.collect_frame_roots
 	local outer_scope = ctx:save_scope()
 	local captured = {}
 	local shadowed = {}
@@ -1852,12 +2019,19 @@ local function translate_function_body(ctx, node, depth, native_signature)
 	local saved_scope = ctx:save_scope()
 	
 	local params_extraction = ""
+	local params_root_guards = ""
 	local param_index_offset = 0
 	local param_names = {}
+	local function parameter_root_guard(raw_name, cpp_name)
+		if not is_resumable or raw_name == "_" then return "" end
+		return "    LuaFrameRootRegistration _frame_root_" .. ctx:get_unique_id() ..
+			"(_task_promise, " .. cpp_name .. ");\n"
+	end
 	
 	if node[1] == "method_declaration" or node.is_method then
 		params_extraction = params_extraction .. "    LuaValue self; if (n_args > 0) [[likely]] self = args[0]; else LuaValue(std::monostate{});\n"
 		ctx:declare_variable("self")
+		params_root_guards = params_root_guards .. parameter_root_guard("self", "self")
 		param_index_offset = 1
 		table.insert(param_names, "self")
 	end
@@ -1874,14 +2048,19 @@ local function translate_function_body(ctx, node, depth, native_signature)
 			params_extraction = params_extraction .. "    LuaValue " .. cpp_name .. 
 				"; if (n_args > " .. vector_idx .. ") [[likely]] " .. cpp_name .. 
 				" = args[" .. vector_idx .. "]; else ".. cpp_name .." = LuaValue(std::monostate{});\n"
+			params_root_guards = params_root_guards .. parameter_root_guard(param_raw_name, cpp_name)
 			
 			table.insert(param_names, param_raw_name)
+			ctx.current_function_fixed_params_count = ctx.current_function_fixed_params_count + 1
 		end
 	end
 	
 	local params_list = params_node[5] or empty_table
 	local num_params = #params_list
-	local arity = param_index_offset + num_params
+	-- Varargs are not fixed parameters. Keep the ABI offset at self plus named
+	-- parameters so synchronous compatibility bodies slice `...` at the same
+	-- position as their generated coroutine bodies.
+	local arity = #param_names
 	local has_vararg = false
 	if params_node[5] then
 		for _, p in ipairs(params_node[5]) do if p[1] == "varargs" then has_vararg = true break end end
@@ -1890,15 +2069,31 @@ local function translate_function_body(ctx, node, depth, native_signature)
 	local saved_return_stmt = ctx.current_return_stmt
 	local saved_specialized_mode = ctx.specialized_return_mode
 	local saved_specialized_return_type = ctx.specialized_return_type
+	local saved_async_mode = ctx.async_mode
 	
 	local saved_uses_ret_buf = ctx.uses_ret_buf
+	ctx.frame_root_names = {}
+	for _, name in ipairs(captured_names) do
+		if name ~= "_" then ctx.frame_root_names[name] = true end
+	end
+	for _, name in ipairs(param_names) do
+		if name ~= "_" then ctx.frame_root_names[name] = true end
+	end
+	ctx.collect_frame_roots = is_resumable
 	ctx.uses_ret_buf = false
+	ctx.async_mode = is_resumable
 	ctx.specialized_return_mode = false
-	ctx.current_return_stmt = "return;"
+	ctx.current_return_stmt = is_resumable and "co_return out_result;" or "return;"
 	local body_code = translate_node(ctx, body_node, depth + 1, { no_braces = true })
 	local body_stmts = ctx:capture_end()
 	
-	local buffer_decl = ctx.uses_ret_buf and ("    LuaRetBufGuard _ret_buf_guard; LuaValueVector& _func_ret_buf = _ret_buf_guard.buf;\n") or ""
+	local buffer_decl
+	if is_resumable then
+		buffer_decl = "    LuaSmallResults out_result; LuaSmallResults _func_ret_buf; LuaSmallResults _frame_snapshot;\n" ..
+			"    auto& _task_promise = co_await LuaTask::register_roots(_owned_args, out_result, _func_ret_buf, _frame_snapshot);\n"
+	else
+		buffer_decl = ctx.uses_ret_buf and ("    LuaRetBufGuard _ret_buf_guard; LuaValueVector& _func_ret_buf = _ret_buf_guard.buf;\n") or ""
+	end
 	
 	local combined_body = body_code .. body_stmts
 	local has_terminal_return = combined_body:match("return[^;]*;%s*$")
@@ -1907,11 +2102,56 @@ local function translate_function_body(ctx, node, depth, native_signature)
 	if environment_name then capture_values[#capture_values + 1] = environment_name end
 	for _, name in ipairs(direct_capture_names) do capture_values[#capture_values + 1] = name end
 	local capture_clause = "[" .. table.concat(capture_values, ", ") .. "]"
-	local var_lambda = capture_clause .. "(const LuaValue* args, size_t n_args, LuaValueVector& out_result) mutable -> void {\n" .. buffer_decl .. params_extraction .. combined_body
+	local lambda_signature
+	if is_resumable then
+		lambda_signature = "(LuaCallContext& _call_context, LuaSmallResults _owned_args) mutable -> LuaTask {\n" ..
+			"    const LuaValue* args = _owned_args.data(); size_t n_args = _owned_args.size();\n"
+	else
+		lambda_signature = "(const LuaValue* args, size_t n_args, LuaValueVector& out_result) mutable -> void {\n"
+	end
+	local var_lambda = capture_clause .. lambda_signature .. buffer_decl .. params_extraction ..
+		(is_resumable and params_root_guards or "") .. combined_body
 	if not has_terminal_return then
 		var_lambda = var_lambda .. "\n    out_result.clear();"
+		if is_resumable then var_lambda = var_lambda .. " co_return out_result;" end
 	end
 	var_lambda = var_lambda .. "\n}"
+
+	-- Resumable functions also keep a synchronous compatibility entry. Proven
+	-- non-yielding callers use this path without allocating a coroutine frame;
+	-- an actual yield through it is rejected by the runtime C-boundary rule.
+	local sync_lambda = nil
+	if is_resumable then
+		local sync_scope = {}
+		for key, value in pairs(saved_scope) do sync_scope[key] = value end
+		ctx:restore_scope(sync_scope)
+		ctx:capture_start()
+		if node[1] == "method_declaration" or node.is_method then
+			ctx:declare_variable("self")
+		end
+		for _, param_node in ipairs(params_node[5] or empty_table) do
+			if param_node[1] == "identifier" then ctx:declare_variable(param_node[3]) end
+		end
+		ctx.current_function_fixed_params_count = arity
+		ctx.collect_frame_roots = false
+		ctx.uses_ret_buf = false
+		ctx.collect_frame_roots = false
+		ctx.async_mode = false
+		ctx.specialized_return_mode = false
+		ctx.current_return_stmt = "return;"
+		local sync_body_code = translate_node(ctx, body_node, depth + 1, { no_braces = true })
+		local sync_body_stmts = ctx:capture_end()
+		local sync_combined = sync_body_code .. sync_body_stmts
+		local sync_buffer_decl = ctx.uses_ret_buf and
+			("    LuaRetBufGuard _ret_buf_guard; LuaValueVector& _func_ret_buf = _ret_buf_guard.buf;\n") or ""
+		sync_lambda = capture_clause ..
+			"(const LuaValue* args, size_t n_args, LuaValueVector& out_result) mutable -> void {\n" ..
+			sync_buffer_decl .. params_extraction .. sync_combined
+		if not sync_combined:match("return[^;]*;%s*$") then
+			sync_lambda = sync_lambda .. "\n    out_result.clear();"
+		end
+		sync_lambda = sync_lambda .. "\n}"
+	end
 	
 	local spec_lambda = nil
 	if arity <= 3 and not has_vararg then
@@ -1967,16 +2207,24 @@ local function translate_function_body(ctx, node, depth, native_signature)
 	ctx.uses_ret_buf = saved_uses_ret_buf
 	ctx.specialized_return_mode = saved_specialized_mode
 	ctx.specialized_return_type = saved_specialized_return_type
+	ctx.async_mode = saved_async_mode
+	ctx.frame_root_names = saved_frame_root_names
+	ctx.collect_frame_roots = saved_collect_frame_roots
 	ctx.current_return_stmt = saved_return_stmt
 	ctx:restore_scope(outer_scope)
 	ctx.current_function_fixed_params_count = prev_param_count
 	
-	return var_lambda, spec_lambda, arity
+	return var_lambda, spec_lambda, arity, environment_name, sync_lambda
 end
 
 register_handler("function_expression", function(ctx, node, depth)
-	local var_lambda, spec_lambda, arity = translate_function_body(ctx, node, depth)
-	if spec_lambda then
+	local var_lambda, spec_lambda, arity, environment_name, sync_lambda = translate_function_body(ctx, node, depth)
+	if node:meta().resumable then
+		local template = spec_lambda and ("<" .. arity .. ">") or ""
+		return "make_lua_generated_async_callable" .. template .. "(" .. var_lambda .. ", " .. sync_lambda ..
+			(spec_lambda and (", " .. spec_lambda) or "") ..
+			(environment_name and (", " .. environment_name) or "") .. ")"
+	elseif spec_lambda then
 		return "make_specialized_callable<" .. arity .. ">(" .. var_lambda .. ", " .. spec_lambda .. ")"
 	else
 		return "make_lua_callable(" .. var_lambda .. ")"
@@ -1987,7 +2235,13 @@ register_handler("function_declaration", function(ctx, node, depth)
 	local ptr_name = nil
 	local func_name = node[3]
 	local is_local = node:meta().is_local
-	local is_non_escaping = is_local and func_name and ctx.non_escaping_functions and ctx.non_escaping_functions[func_name]
+	-- A conservative resumability mark must not pessimize a synchronous
+	-- compatibility body. Non-escaping locals can stay direct there because an
+	-- attempted suspension is already a C-boundary error; the generated async
+	-- body still materializes a LuaCallable and reaches it through co_await.
+	local is_non_escaping = is_local and func_name and not ctx.async_mode and
+		not node:meta().requires_async_callable and
+		ctx.non_escaping_functions and ctx.non_escaping_functions[func_name]
 
 	-- Non-escaping path: skip shared_ptr pre-declaration
 	if is_local and func_name and not is_non_escaping then
@@ -1998,7 +2252,7 @@ register_handler("function_declaration", function(ctx, node, depth)
 	end
 	
 	local native_signature = is_non_escaping and ctx.function_signatures and ctx.function_signatures[func_name] or nil
-	local var_lambda, spec_lambda, arity = translate_function_body(ctx, node, depth, native_signature)
+	local var_lambda, spec_lambda, arity, environment_name, sync_lambda = translate_function_body(ctx, node, depth, native_signature)
 	
 	-- Non-escaping local functions: emit direct auto lambdas
 	if is_non_escaping then
@@ -2008,7 +2262,8 @@ register_handler("function_declaration", function(ctx, node, depth)
 		ctx:declare_variable(func_name, decl_info)
 		
 		local prev_stmts = ctx:flush_statements()
-		local result = prev_stmts .. "auto " .. var_name .. " = " .. var_lambda .. ";\n"
+		local direct_lambda = node:meta().resumable and sync_lambda or var_lambda
+		local result = prev_stmts .. "auto " .. var_name .. " = " .. direct_lambda .. ";\n"
 		if spec_lambda then
 			result = result .. "auto " .. spec_name .. " = " .. spec_lambda .. ";\n"
 		end
@@ -2016,7 +2271,12 @@ register_handler("function_declaration", function(ctx, node, depth)
 	end
 	
 	local callable_expr
-	if spec_lambda then
+	if node:meta().resumable then
+		local template = spec_lambda and ("<" .. arity .. ">") or ""
+		callable_expr = "make_lua_generated_async_callable" .. template .. "(" .. var_lambda .. ", " .. sync_lambda ..
+			(spec_lambda and (", " .. spec_lambda) or "") ..
+			(environment_name and (", " .. environment_name) or "") .. ")"
+	elseif spec_lambda then
 		callable_expr = "make_specialized_callable<" .. arity .. ">(" .. var_lambda .. ", " .. spec_lambda .. ")"
 	else
 		callable_expr = "make_lua_callable(" .. var_lambda .. ")"
@@ -2035,6 +2295,7 @@ register_handler("function_declaration", function(ctx, node, depth)
 		if is_local then
 			local var_name = sanitize_cpp_identifier(func_name)
 			return prev_stmts .. "LuaValue " .. var_name .. " = " .. callable_expr .. ";\n" ..
+				ctx:frame_root_guard_code(func_name) ..
 				ptr_name .. "->callable = " .. var_name .. ";\n"
 		else
 			return prev_stmts .. "_G->set(\"" .. func_name .. "\", " .. callable_expr .. ");\n"
@@ -2045,9 +2306,14 @@ register_handler("function_declaration", function(ctx, node, depth)
 end)
 
 register_handler("method_declaration", function(ctx, node, depth)
-	local var_lambda, spec_lambda, arity = translate_function_body(ctx, node, depth)
+	local var_lambda, spec_lambda, arity, environment_name, sync_lambda = translate_function_body(ctx, node, depth)
 	local callable_expr
-	if spec_lambda then
+	if node:meta().resumable then
+		local template = spec_lambda and ("<" .. arity .. ">") or ""
+		callable_expr = "make_lua_generated_async_callable" .. template .. "(" .. var_lambda .. ", " .. sync_lambda ..
+			(spec_lambda and (", " .. spec_lambda) or "") ..
+			(environment_name and (", " .. environment_name) or "") .. ")"
+	elseif spec_lambda then
 		callable_expr = "make_specialized_callable<" .. arity .. ">(" .. var_lambda .. ", " .. spec_lambda .. ")"
 	else
 		callable_expr = "make_lua_callable(" .. var_lambda .. ")"
@@ -2219,9 +2485,10 @@ end)
 
 register_handler("for_numeric_statement", function(ctx, node, depth)
 	local prev_stmts = ctx:flush_statements()
+	local saved_scope = ctx:save_scope()
+	local saved_frame_roots = ctx:save_frame_roots()
 	
 	local var_raw_name = node[5][1][3]
-	local var_name = sanitize_cpp_identifier(var_raw_name)
 	local start_node = node[5][2]
 	local end_node = node[5][3]
 	
@@ -2265,7 +2532,7 @@ register_handler("for_numeric_statement", function(ctx, node, depth)
 	local step_var = "step_" .. loop_id
 	
 	local cpp_type = is_integer_loop and "long long" or "double"
-	ctx:declare_variable(var_raw_name, cpp_type)
+	local var_name = ctx:declare_variable(var_raw_name, cpp_type)
 
 	local start_cpp = is_integer_loop and ctx:to_long_long(start_val, start_type) or ctx:to_double(start_val, start_type)
 	local end_cpp = is_integer_loop and ctx:to_long_long(end_val, end_type) or ctx:to_double(end_val, end_type)
@@ -2294,21 +2561,28 @@ register_handler("for_numeric_statement", function(ctx, node, depth)
 	
 	local inner_body = translate_node(ctx, body_node, depth + 1, { no_braces = true })
 	cpp_block = cpp_block .. inner_body .. "    }\n}\n"
+	ctx:restore_scope(saved_scope)
+	ctx:restore_frame_roots(saved_frame_roots)
 	
 	return prev_stmts .. cpp_block
 end)
 
 register_handler("for_generic_statement", function(ctx, node, depth)
 	local prev_stmts = ctx:flush_statements()
+	local saved_scope = ctx:save_scope()
+	local saved_frame_roots = ctx:save_frame_roots()
 	
 	local var_list_node = node[5][1]
 	local expr_list_node = node[5][2]
 	local body_node = node[5][3]
 	local loop_vars = {}
-	
-	for _, var_node in ipairs(var_list_node[5] or empty_table) do
-		local cpp_var_name = ctx:declare_variable(var_node[3])
-		table.insert(loop_vars, cpp_var_name)
+	local loop_var_names = {}
+	local function declare_loop_variables()
+		for _, var_node in ipairs(var_list_node[5] or empty_table) do
+			local cpp_var_name = ctx:declare_variable(var_node[3])
+			table.insert(loop_vars, cpp_var_name)
+			table.insert(loop_var_names, var_node[3])
+		end
 	end
 	
 	local iter_func_var = "iter_func_" .. ctx:get_unique_id()
@@ -2335,11 +2609,12 @@ register_handler("for_generic_statement", function(ctx, node, depth)
 		end
 	end
 
-	if is_ipairs and #loop_vars <= 2 then
+	if is_ipairs and #(var_list_node[5] or empty_table) <= 2 then
 		local call_node = expr_list_node[5][1]
 		table_to_iter = translate_node(ctx, call_node[5][2], depth + 1)
 		local stmts = ctx:flush_statements()
 		table.insert(parts, stmts)
+		declare_loop_variables()
 		
 		local idx_var = "i_" .. ctx:get_unique_id()
 		local t_obj = "t_obj_" .. ctx:get_unique_id()
@@ -2347,13 +2622,17 @@ register_handler("for_generic_statement", function(ctx, node, depth)
 		table.insert(parts, "for (size_t " .. idx_var .. " = 0; " .. idx_var .. " < " .. t_obj .. "->array_part.size(); ++" .. idx_var .. ") {\n")
 		if #loop_vars >= 1 then
 			table.insert(parts, "    LuaValue " .. loop_vars[1] .. " = static_cast<long long>(" .. idx_var .. " + 1);\n")
+			table.insert(parts, "    " .. ctx:frame_root_guard_code(loop_var_names[1]))
 		end
 		if #loop_vars >= 2 then
 			table.insert(parts, "    LuaValue " .. loop_vars[2] .. " = " .. t_obj .. "->array_part[" .. idx_var .. "];\n")
+			table.insert(parts, "    " .. ctx:frame_root_guard_code(loop_var_names[2]))
 		end
 		table.insert(parts, "    if ((" .. (#loop_vars >= 2 and loop_vars[2] or (t_obj .. "->array_part[" .. idx_var .. "]")) .. ").is_nil()) break;\n")
 		table.insert(parts, translate_node(ctx, body_node, depth + 1, { no_braces = true }))
 		table.insert(parts, "\n}\n}\n")
+		ctx:restore_scope(saved_scope)
+		ctx:restore_frame_roots(saved_frame_roots)
 		return table.concat(parts)
 	end
 
@@ -2368,6 +2647,8 @@ register_handler("for_generic_statement", function(ctx, node, depth)
 		table.insert(parts, stmts)
 		table.insert(parts, "LuaValueVector " .. results_var .. " = " .. iterator_values_code .. ";\n")
 	end
+
+	declare_loop_variables()
 	
 	table.insert(parts, "LuaValue " .. iter_func_var .. " = (" .. results_var .. ".size() > 0) ? " .. results_var .. "[0] : LuaValue(std::monostate{});\n")
 	table.insert(parts, "LuaValue " .. iter_state_var .. " = (" .. results_var .. ".size() > 1) ? " .. results_var .. "[1] : LuaValue(std::monostate{});\n")
@@ -2389,11 +2670,14 @@ register_handler("for_generic_statement", function(ctx, node, depth)
 		table.insert(parts, "    LuaValue " .. var_cpp_name .. " = (" .. 
 				current_vals_var .. ".size() > " .. (i - 1) .. ") ? " .. 
 				current_vals_var .. "[" .. (i - 1) .. "] : LuaValue(std::monostate{});\n")
+		table.insert(parts, "    " .. ctx:frame_root_guard_code(loop_var_names[i]))
 	end
 	
 	table.insert(parts, "    " .. iter_value_var .. " = " .. loop_vars[1] .. ";\n")
 	table.insert(parts, translate_node(ctx, body_node, depth + 1, { no_braces = true }))
 	table.insert(parts, "\n}}\n")
+	ctx:restore_scope(saved_scope)
+	ctx:restore_frame_roots(saved_frame_roots)
 	
 	return table.concat(parts)
 end)
@@ -2451,6 +2735,183 @@ end
 --------------------------------------------------------------------------------
 -- Analysis: Override Detection
 --------------------------------------------------------------------------------
+
+-- Resumability is a property of a complete call path, not merely a function
+-- containing the token `yield`. Build a conservative call graph, seed it with
+-- direct/aliased yields and operations which can enter user code, then propagate
+-- the property to a fixed point. Calls proven to target ordinary builtins or a
+-- non-resumable local function retain the existing synchronous ABI.
+local function analyze_resumability(ast)
+	local functions = {}
+	local named_functions = {}
+	local function_tags = {
+		function_declaration = true,
+		function_expression = true,
+		method_declaration = true,
+	}
+
+	local function collect(node)
+		if type(node) ~= "table" then return end
+		if function_tags[node[1]] then
+			functions[#functions + 1] = node
+			if node[3] then named_functions[node[3]] = node end
+		end
+		for _, child in ipairs(node[5] or empty_table) do collect(child) end
+	end
+	collect(ast)
+
+	-- These entry points are implemented without calling a Lua value. Library
+	-- member calls are likewise safe except for coroutine.yield itself.
+	local safe_identifier_calls = {
+		print=true, type=true, tonumber=true, tostring=true, error=true, assert=true,
+		setmetatable=true, getmetatable=true, rawget=true, rawset=true, rawequal=true,
+		next=true, select=true, collectgarbage=true, require=true, loadfile=true,
+		dofile=true, load=true,
+	}
+
+	local infos = {}
+	for _, fn in ipairs(functions) do
+		local info = { node=fn, calls={}, call_nodes={}, aliases={}, resumable=false }
+		infos[fn] = info
+
+		local body = fn[5] and fn[5][2]
+		local function is_yield_member(value)
+			return value and value[1] == "member_expression" and value[5] and
+				value[5][1] and value[5][1][1] == "identifier" and value[5][1][3] == "coroutine" and
+				value[5][2] and value[5][2][3] == "yield"
+		end
+
+		-- First collect simple aliases. Iterate because `local b = a` may precede
+		-- or follow another alias within the same function.
+		local alias_edges = {}
+		local function collect_aliases(node)
+			if type(node) ~= "table" then return end
+			if node ~= fn and function_tags[node[1]] then return end
+			if node[1] == "local_declaration" then
+				local variables = node[5] and node[5][1]
+				local expressions = node[5] and node[5][2]
+				for index, variable in ipairs(variables and variables[5] or empty_table) do
+					local value = expressions and expressions[5] and expressions[5][index]
+					if variable[1] == "identifier" and value then
+						if is_yield_member(value) then info.aliases[variable[3]] = "yield"
+						elseif value[1] == "identifier" then alias_edges[variable[3]] = value[3] end
+					end
+				end
+			elseif node[1] == "assignment_statement" then
+				local variables = node[5] and node[5][1]
+				local expressions = node[5] and node[5][2]
+				for index, variable in ipairs(variables and variables[5] or empty_table) do
+					local value = expressions and expressions[5] and expressions[5][index]
+					if variable[1] == "identifier" and value then
+						if is_yield_member(value) then info.aliases[variable[3]] = "yield"
+						elseif value[1] == "identifier" then alias_edges[variable[3]] = value[3] end
+					end
+				end
+			end
+			for _, child in ipairs(node[5] or empty_table) do collect_aliases(child) end
+		end
+		collect_aliases(body)
+		local changed = true
+		while changed do
+			changed = false
+			for alias, source in pairs(alias_edges) do
+				local target = info.aliases[source] or (named_functions[source] and source)
+				if target and info.aliases[alias] ~= target then info.aliases[alias] = target; changed = true end
+			end
+		end
+
+		local function scan(node, is_call_callee)
+			if type(node) ~= "table" then return end
+			if node ~= fn and function_tags[node[1]] then return end
+			local tag = node[1]
+			if tag == "call_expression" then
+				local callee = node[5] and node[5][1]
+				local target
+				local may_resume = false
+				if is_yield_member(callee) then
+					may_resume = true
+				elseif callee and callee[1] == "identifier" then
+					local name = callee[3]
+					local alias = info.aliases[name]
+					if alias == "yield" then may_resume = true
+					elseif alias and named_functions[alias] then target = named_functions[alias]
+					elseif named_functions[name] then target = named_functions[name]
+					elseif not safe_identifier_calls[name] then may_resume = true end
+				elseif callee and callee[1] == "member_expression" then
+					local base = callee[5] and callee[5][1]
+					-- Calls through standard-library tables are native and non-yielding;
+					-- an overridden/dynamic table will still be handled conservatively at runtime.
+					if not (base and base[1] == "identifier" and lua_global_libraries[base[3]]) then
+						may_resume = true
+					end
+				else
+					may_resume = true
+				end
+				if target then info.calls[#info.calls + 1] = target end
+				if may_resume then node:meta().resumable_call = true; info.resumable = true end
+				info.call_nodes[#info.call_nodes + 1] = {node=node, target=target}
+				for index, child in ipairs(node[5] or empty_table) do scan(child, index == 1) end
+				return
+			elseif tag == "method_call_expression" then
+				node:meta().resumable_call = true
+				info.resumable = true
+			elseif tag == "binary_expression" then
+				local metamethod_operators = {
+					["+"]=true, ["-"]=true, ["*"]=true, ["/"]=true, ["//"]=true,
+					["%"]=true, ["^"]=true, [".."]=true, ["=="]=true, ["~="]=true,
+					["<"]=true, [">"]=true, ["<="]=true, [">="]=true,
+				}
+				if metamethod_operators[node[2]] then
+					node:meta().resumable_operation = true
+					info.resumable = true
+				end
+			elseif tag == "unary_expression" and (node[2] == "-" or node[2] == "#") then
+				node:meta().resumable_operation = true
+				info.resumable = true
+			elseif (tag == "member_expression" or tag == "table_index_expression") and not is_call_callee then
+				local base = node[5] and node[5][1]
+				local base_name = base and base[1] == "identifier" and base[3]
+				local proven_direct = base_name and lua_global_libraries[base_name]
+				if not proven_direct then
+					node:meta().resumable_access = true
+					info.resumable = true
+				end
+			end
+			for _, child in ipairs(node[5] or empty_table) do scan(child, false) end
+		end
+		scan(body, false)
+	end
+
+	local changed = true
+	while changed do
+		changed = false
+		for _, info in pairs(infos) do
+			if not info.resumable then
+				for _, target in ipairs(info.calls) do
+					if infos[target] and infos[target].resumable then
+						info.resumable = true
+						changed = true
+						break
+					end
+				end
+			end
+		end
+	end
+
+	for fn, info in pairs(infos) do
+		fn:meta().resumable = info.resumable
+		if info.resumable then
+			for _, target in ipairs(info.calls) do
+				if target then target:meta().requires_async_callable = true end
+			end
+		end
+		for _, call in ipairs(info.call_nodes) do
+			if call.target and infos[call.target] and infos[call.target].resumable then
+				call.node:meta().resumable_call = true
+			end
+		end
+	end
+end
 
 -- Helper: Check if a subtree contains an identifier with the given name
 local function tree_contains_identifier(node, name)
@@ -3095,6 +3556,7 @@ function CppTranslator:translate_recursive(ast_root, file_name, for_header, curr
 	local ctx = TranslatorContext:new(self, for_header, current_module_object_name, is_main_script)
 	
 	if not for_header then
+		analyze_resumability(ast_root)
 		analyze_overrides(ast_root, ctx)
 	end
 

@@ -20,6 +20,21 @@ local function aliased_yield_cases()
 end
 aliased_yield_cases()
 
+local function propagated_yield_cases()
+    local function leaf(value)
+        return coroutine.yield("propagated", value)
+    end
+    local function middle(value)
+        return leaf(value)
+    end
+    local co = coroutine.create(middle)
+    local ok, label, value = coroutine.resume(co, 17)
+    print("CASE", "propagated-yield", ok, label, value)
+    ok, value = coroutine.resume(co, 23)
+    print("CASE", "propagated-return", ok, value)
+end
+propagated_yield_cases()
+
 local function nested_cases()
     local outer = coroutine.create(function()
         local inner = coroutine.create(function()
@@ -53,6 +68,69 @@ local function metamethod_cases()
 end
 metamethod_cases()
 
+local function metamethod_operation_cases()
+    local add_meta = {__add = function(left, right)
+        coroutine.yield("add-yield")
+        return left.value + right.value
+    end}
+    local left = setmetatable({value = 4}, add_meta)
+    local right = setmetatable({value = 6}, add_meta)
+    local add_co = coroutine.create(function() return left + right end)
+    local ok, value = coroutine.resume(add_co)
+    print("CASE", "add-yield", ok, value)
+    ok, value = coroutine.resume(add_co)
+    print("CASE", "add-return", ok, value)
+
+    local newindex_meta = {__newindex = function(target, key, assigned)
+        coroutine.yield("newindex-yield")
+        rawset(target, key, assigned)
+    end}
+    local target = setmetatable({}, newindex_meta)
+    local set_co = coroutine.create(function()
+        target.answer = 42
+        return target.answer
+    end)
+    ok, value = coroutine.resume(set_co)
+    print("CASE", "newindex-yield", ok, value)
+    ok, value = coroutine.resume(set_co)
+    print("CASE", "newindex-return", ok, value)
+
+    local len_target = setmetatable({}, {__len = function()
+        coroutine.yield("len-yield")
+        return 5
+    end})
+    local len_co = coroutine.create(function() return #len_target end)
+    ok, value = coroutine.resume(len_co)
+    print("CASE", "len-yield", ok, value)
+    ok, value = coroutine.resume(len_co)
+    print("CASE", "len-return", ok, value)
+end
+metamethod_operation_cases()
+
+local function dynamic_call_cases()
+    local receiver = {}
+    receiver.run = function(self, value)
+        coroutine.yield("method-yield", self == receiver)
+        return value
+    end
+    local method_co = coroutine.create(function() return receiver:run(31) end)
+    local ok, label, same = coroutine.resume(method_co)
+    print("CASE", "method-yield", ok, label, same)
+    ok, label = coroutine.resume(method_co)
+    print("CASE", "method-return", ok, label)
+
+    local callable = setmetatable({}, {__call = function(_, value)
+        coroutine.yield("call-yield")
+        return value
+    end})
+    local call_co = coroutine.create(function() return callable(37) end)
+    ok, label = coroutine.resume(call_co)
+    print("CASE", "call-yield", ok, label)
+    ok, label = coroutine.resume(call_co)
+    print("CASE", "call-return", ok, label)
+end
+dynamic_call_cases()
+
 local function failure_cases()
     local co = coroutine.create(function() error("differential-marker") end)
     local ok, message = coroutine.resume(co)
@@ -61,6 +139,29 @@ local function failure_cases()
     print("CASE", "dead", ok, string.find(message, "dead") ~= nil)
 end
 failure_cases()
+
+local function c_boundary_cases()
+    local co = coroutine.create(function()
+        table.sort({2, 1}, function(a, b)
+            coroutine.yield("prohibited")
+            return a < b
+        end)
+    end)
+    local ok, message = coroutine.resume(co)
+    print("CASE", "c-boundary", ok,
+        type(message) == "string" and string.find(message, "yield", 1, true) ~= nil)
+end
+c_boundary_cases()
+
+local function running_cases()
+    local co = coroutine.create(function()
+        local current, is_main = coroutine.running()
+        return coroutine.status(current), is_main
+    end)
+    local ok, status, is_main = coroutine.resume(co)
+    print("CASE", "running", ok, status, is_main)
+end
+running_cases()
 
 local function wrap_cases()
     local wrapped = coroutine.wrap(function(value)

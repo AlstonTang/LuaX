@@ -23,6 +23,15 @@ public:
 	static constexpr std::size_t BUCKET_SIZES[BUCKET_COUNT] = {32, 64, 96, 128, 192, 256, 512, 1024};
 
 	[[nodiscard]] static void* allocate(std::size_t n) {
+		// Let address sanitizers own allocation lifetimes so freed blocks are
+		// poisoned instead of being hidden in the runtime's TLS freelists.
+#if defined(__SANITIZE_ADDRESS__)
+		void* result = ::operator new(n);
+		const std::size_t stats_index = n > BUCKET_SIZES[BUCKET_COUNT - 1]
+			? BUCKET_COUNT : get_bucket_index(n);
+		luax_alloc_stats::record_size_allocate(stats_index, n);
+		return result;
+#else
 		// Fallback to global new if TLS is dead or size is too large
 		if (LUA_POOL_UNLIKELY(is_destroyed() || n > BUCKET_SIZES[BUCKET_COUNT - 1])) {
 			void* result = ::operator new(n);
@@ -44,11 +53,19 @@ public:
 
 		// Allocate a new chunk of the specific bucket size
 		return ::operator new(BUCKET_SIZES[index]);
+#endif
 	}
 
 	static void deallocate(void* p, std::size_t n) noexcept {
 		if (LUA_POOL_UNLIKELY(!p)) return;
 
+#if defined(__SANITIZE_ADDRESS__)
+		const std::size_t stats_index = n > BUCKET_SIZES[BUCKET_COUNT - 1]
+			? BUCKET_COUNT : get_bucket_index(n);
+		luax_alloc_stats::record_size_deallocate(stats_index);
+		::operator delete(p);
+		return;
+#else
 		// If TLS is destroyed, we cannot access the buckets; return to OS
 		if (LUA_POOL_UNLIKELY(is_destroyed() || n > BUCKET_SIZES[BUCKET_COUNT - 1])) {
 			const std::size_t stats_index = n > BUCKET_SIZES[BUCKET_COUNT - 1]
@@ -66,6 +83,7 @@ public:
 		FreeNode* node = static_cast<FreeNode*>(p);
 		node->next = pool.buckets[index];
 		pool.buckets[index] = node;
+#endif
 	}
 
 	// Restored cleanup method

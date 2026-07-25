@@ -215,7 +215,7 @@ public:
 	using const_reverse_iterator = std::reverse_iterator<const_iterator>;
 	static constexpr size_type INLINE_CAPACITY = 4;
 
-	LuaSmallResults() = default;
+	LuaSmallResults() noexcept : inline_storage_{} {}
 	explicit LuaSmallResults(size_type count) { resize(count); }
 	LuaSmallResults(size_type count, const LuaValue& value) { assign(count, value); }
 	template <typename InputIt, std::enable_if_t<!std::is_integral_v<InputIt>, int> = 0>

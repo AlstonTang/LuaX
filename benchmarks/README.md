@@ -33,6 +33,15 @@ The recorded pre-state-machine 10,000-yield LuaX baseline is 0.0659 seconds.
 Package 3 must reduce this to at most 0.00659 seconds and create 500 suspended
 coroutines without creating worker threads.
 
+The final Package 3 Linux x86-64 gate used seven measured runs after one warm-up.
+Its 10,000-yield median was 0.002655 seconds (24.8x faster than the recorded
+baseline), and 500 coroutine creations took 0.000117 seconds. The live Package 2
+reference comparison reported a 1.02568 non-coroutine geometric-mean ratio
+(2.57% regression), below the 5% limit. The allocation workload reached 4,196
+KiB maximum RSS; the benchmark fixture generated 33,596 bytes and built in
+2.663 seconds. Deterministic self-generation produced 3,878,271 bytes of C++ and
+headers.
+
 ## Correctness and toolchain gates
 
 Run these gates before recording new baseline values:

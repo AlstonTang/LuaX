@@ -2,12 +2,14 @@
 #define COROUTINE_HPP
 
 #include "lua_object.hpp"
-#include <thread>
-#include <mutex>
-#include <condition_variable>
 #include <memory>
 #include <vector>
 #include <exception>
+#if !defined(__linux__)
+#include <thread>
+#include <mutex>
+#include <condition_variable>
+#endif
 
 class LuaCoroutine : public LuaRefCounted {
 public:
@@ -15,6 +17,12 @@ public:
 
 	LuaCallable* func;
 	Status status = Status::SUSPENDED;
+	bool started = false;
+
+#if defined(__linux__)
+	LuaCallContext call_context{true};
+	LuaTask root_task;
+#else
 	std::thread worker;
 	
 	std::mutex mtx;
@@ -26,7 +34,6 @@ public:
 	bool error_occurred = false;
 	
 	// Synchronization states
-	bool started = false;
 	bool terminate = false;
 	bool results_copied = false;
 
@@ -36,6 +43,7 @@ public:
 	
 	const LuaValue* out_args_ptr = nullptr;
 	size_t out_args_size = 0;
+#endif
 
 	LuaCoroutine(LuaCallable* f);
 	~LuaCoroutine();
@@ -49,9 +57,12 @@ public:
 		LuaObjectPool::deallocate(ptr, size);
 	}
 
+#if !defined(__linux__)
 	void run();
+#endif
 	void resume(const LuaValue* args, size_t n_args, LuaValueVector& out);
 	static void yield(const LuaValue* args, size_t n_args, LuaValueVector& out);
+	void trace(LuaClosureEnvironment::TraceVisitor visitor, void* context) const;
 };
 
 extern thread_local LuaCoroutine* current_coroutine;

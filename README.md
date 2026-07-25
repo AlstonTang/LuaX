@@ -17,12 +17,19 @@ LuaX is a transpiler that converts Lua 5.4 source code into C++20, allowing you 
 	*   `io`: File I/O, `popen`, `tmpfile`, `lines`, and more.
 	*   `os`: System interaction, date/time, and execution.
 	*   `utf8`: UTF-8 string support.
-	*   `coroutine`: **Thread-based implementation** (Parallelism removed for now, but will be readded later once LuaX is more stable)
+	*   `coroutine`: On Linux, generated C++20 state machines suspend without
+	    worker threads. Other platforms temporarily retain the thread backend
+	    until the state-machine runtime is validated there. The removed
+	    `coroutine.create_parallel`/`coroutine.await` extension remains deferred
+	    for a later, stability-focused design.
 	*   `package`: Basic module loading support.
 *   **C++ Integration**: Generates readable C++ code that uses a custom runtime library (`LuaValue`, `LuaObject`) to emulate Lua's dynamic typing.
 	*	Because the emitted code is C++, it can be much easier to integrate your own custom libraries into this version of Lua.
 	*   Existing `LuaValueVector` callback signatures remain supported. The name now aliases `LuaSmallResults`, with four inline result slots and pooled overflow storage.
 	*   `LuaCallable::start`, `LuaCallContext`, `LuaTask`, and `lua_call_async` provide the resumable call surface; callbacks that only implement synchronous `call(...)` continue to work through the default adapter.
+	*   As in Lua 5.4, a legacy synchronous callback cannot yield across its C++
+	    boundary. Resumable callbacks must use the continuation-aware
+	    `LuaCallable::start(...)` interface.
 *   **Standalone Executables**: Compiles your Lua scripts directly into native binaries.
 
 ## Prerequisites

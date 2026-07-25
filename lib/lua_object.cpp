@@ -363,6 +363,175 @@ LuaValue LuaObject::get_item_internal(const LuaValue& key, int depth) {
 	return LuaValue();
 }
 
+LuaTask lua_get_member_async(
+	LuaCallContext& context, LuaValue base, LuaValue key, int depth) {
+	LuaSmallResults result;
+	if (depth > 100) {
+		result.push_back(LuaValue());
+		co_return result;
+	}
+
+	if (base.index() == INDEX_STRING) {
+		result.push_back(lua_get_member(base, key));
+		co_return result;
+	}
+	if (base.index() != INDEX_OBJECT) {
+		throw std::runtime_error(
+			"attempt to index a " + get_lua_type_name(base) + " value");
+	}
+
+	auto* object = base.get<LuaObject*>();
+	if (key.index() == INDEX_INTEGER) {
+		const auto index = key.get<long long>();
+		if (index >= 1 && index <= static_cast<long long>(object->array_part.size())) {
+			const auto& own = object->array_part[static_cast<size_t>(index - 1)];
+			if (!own.is_nil()) {
+				result.push_back(own);
+				co_return result;
+			}
+		}
+	}
+	if (auto* own = object->find_prop(key); own && !own->is_nil()) {
+		result.push_back(*own);
+		co_return result;
+	}
+
+	const LuaValue index = object->get_metamethod(LuaObject::Metamethod::Index);
+	if (index.index() == INDEX_OBJECT) {
+		co_return co_await lua_get_member_async(context, index, std::move(key), depth + 1);
+	}
+	if (index.index() == INDEX_FUNCTION || index.index() == INDEX_CFUNCTION) {
+		const LuaValue args[] = {base, key};
+		auto values = co_await lua_call_async(context, index, args, 2);
+		result.push_back(values.empty() ? LuaValue() : std::move(values[0]));
+		co_return result;
+	}
+
+	result.push_back(LuaValue());
+	co_return result;
+}
+
+LuaTask lua_set_member_async(
+	LuaCallContext& context, LuaValue base, LuaValue key, LuaValue value, int depth) {
+	if (depth > 100) throw std::runtime_error("metatable chain too long");
+	if (base.index() != INDEX_OBJECT) {
+		throw std::runtime_error(
+			"attempt to index a " + get_lua_type_name(base) + " value");
+	}
+	auto* object = base.get<LuaObject*>();
+	bool has_own_value = false;
+	if (key.index() == INDEX_INTEGER) {
+		const auto index = key.get<long long>();
+		has_own_value = index >= 1 && index <= static_cast<long long>(object->array_part.size()) &&
+			!object->array_part[static_cast<size_t>(index - 1)].is_nil();
+	}
+	if (!has_own_value) {
+		if (auto* own = object->find_prop(key); own && !own->is_nil()) has_own_value = true;
+	}
+	if (has_own_value) {
+		object->set_item(key, value);
+		co_return LuaSmallResults{};
+	}
+
+	LuaValue handler = object->get_metamethod(LuaObject::Metamethod::NewIndex);
+	if (handler.index() == INDEX_OBJECT) {
+		co_return co_await lua_set_member_async(
+			context, std::move(handler), std::move(key), std::move(value), depth + 1);
+	}
+	if (handler.index() == INDEX_FUNCTION || handler.index() == INDEX_CFUNCTION) {
+		const LuaValue args[] = {base, key, value};
+		(void)co_await lua_call_async(context, handler, args, 3);
+		co_return LuaSmallResults{};
+	}
+	object->set_item(key, value);
+	co_return LuaSmallResults{};
+}
+
+namespace {
+LuaValue async_metamethod(const LuaValue& value, LuaObject::Metamethod method) {
+	if (value.index() != INDEX_OBJECT) return LuaValue();
+	return value.get<LuaObject*>()->get_metamethod(method);
+}
+
+LuaSmallResults one_async_result(LuaValue value) {
+	LuaSmallResults result;
+	result.push_back(std::move(value));
+	return result;
+}
+}
+
+LuaTask lua_binary_operation_async(
+	LuaCallContext& context, LuaAsyncBinaryOp operation, LuaValue left, LuaValue right) {
+	LuaObject::Metamethod method = LuaObject::Metamethod::Add;
+	bool reverse = false;
+	bool comparison = false;
+	bool invert = false;
+	switch (operation) {
+		case LuaAsyncBinaryOp::Add: method = LuaObject::Metamethod::Add; break;
+		case LuaAsyncBinaryOp::Sub: method = LuaObject::Metamethod::Sub; break;
+		case LuaAsyncBinaryOp::Mul: method = LuaObject::Metamethod::Mul; break;
+		case LuaAsyncBinaryOp::Div: method = LuaObject::Metamethod::Div; break;
+		case LuaAsyncBinaryOp::IDiv: method = LuaObject::Metamethod::IDiv; break;
+		case LuaAsyncBinaryOp::Mod: method = LuaObject::Metamethod::Mod; break;
+		case LuaAsyncBinaryOp::Pow: method = LuaObject::Metamethod::Pow; break;
+		case LuaAsyncBinaryOp::Concat: method = LuaObject::Metamethod::Concat; break;
+		case LuaAsyncBinaryOp::Eq:
+		case LuaAsyncBinaryOp::Ne: method = LuaObject::Metamethod::Eq; comparison = true; break;
+		case LuaAsyncBinaryOp::Lt: method = LuaObject::Metamethod::Lt; comparison = true; break;
+		case LuaAsyncBinaryOp::Gt: method = LuaObject::Metamethod::Lt; comparison = true; reverse = true; break;
+		case LuaAsyncBinaryOp::Le: method = LuaObject::Metamethod::Le; comparison = true; break;
+		case LuaAsyncBinaryOp::Ge: method = LuaObject::Metamethod::Le; comparison = true; reverse = true; break;
+	}
+	if (operation == LuaAsyncBinaryOp::Ne) invert = true;
+
+	LuaValue handler = async_metamethod(left, method);
+	if (handler.is_nil()) handler = async_metamethod(right, method);
+	if ((operation == LuaAsyncBinaryOp::Eq || operation == LuaAsyncBinaryOp::Ne) &&
+		left.index() == INDEX_OBJECT && right.index() == INDEX_OBJECT) {
+		const LuaValue other = async_metamethod(right, method);
+		if (handler.is_nil() || other.is_nil() || handler != other) handler = LuaValue();
+	}
+	if (handler.index() == INDEX_FUNCTION || handler.index() == INDEX_CFUNCTION) {
+		const LuaValue args[] = {reverse ? right : left, reverse ? left : right};
+		auto values = co_await lua_call_async(context, handler, args, 2);
+		LuaValue value = values.empty() ? LuaValue() : std::move(values[0]);
+		if (comparison) value = LuaValue(invert ? !is_lua_truthy(value) : is_lua_truthy(value));
+		co_return one_async_result(std::move(value));
+	}
+
+	switch (operation) {
+		case LuaAsyncBinaryOp::Add: co_return one_async_result(left + right);
+		case LuaAsyncBinaryOp::Sub: co_return one_async_result(left - right);
+		case LuaAsyncBinaryOp::Mul: co_return one_async_result(left * right);
+		case LuaAsyncBinaryOp::Div: co_return one_async_result(left / right);
+		case LuaAsyncBinaryOp::IDiv: co_return one_async_result(lua_floor_div(left, right));
+		case LuaAsyncBinaryOp::Mod: co_return one_async_result(lua_mod(left, right));
+		case LuaAsyncBinaryOp::Pow: co_return one_async_result(lua_power(left, right));
+		case LuaAsyncBinaryOp::Concat: co_return one_async_result(lua_concat(left, right));
+		case LuaAsyncBinaryOp::Eq: co_return one_async_result(LuaValue(lua_equals(left, right)));
+		case LuaAsyncBinaryOp::Ne: co_return one_async_result(LuaValue(!lua_equals(left, right)));
+		case LuaAsyncBinaryOp::Lt: co_return one_async_result(LuaValue(lua_less_than(left, right)));
+		case LuaAsyncBinaryOp::Gt: co_return one_async_result(LuaValue(lua_greater_than(left, right)));
+		case LuaAsyncBinaryOp::Le: co_return one_async_result(LuaValue(lua_less_equals(left, right)));
+		case LuaAsyncBinaryOp::Ge: co_return one_async_result(LuaValue(lua_greater_equals(left, right)));
+	}
+	co_return one_async_result(LuaValue());
+}
+
+LuaTask lua_unary_operation_async(
+	LuaCallContext& context, LuaAsyncUnaryOp operation, LuaValue value) {
+	const auto method = operation == LuaAsyncUnaryOp::Neg ?
+		LuaObject::Metamethod::Unm : LuaObject::Metamethod::Len;
+	LuaValue handler = async_metamethod(value, method);
+	if (handler.index() == INDEX_FUNCTION || handler.index() == INDEX_CFUNCTION) {
+		const LuaValue args[] = {value};
+		auto values = co_await lua_call_async(context, handler, args, 1);
+		co_return one_async_result(values.empty() ? LuaValue() : std::move(values[0]));
+	}
+	if (operation == LuaAsyncUnaryOp::Neg) co_return one_async_result(-value);
+	co_return one_async_result(lua_get_length(value));
+}
+
 void LuaObject::set_item(const LuaValue& key, const LuaValue& value) {
 	long long idx = -1;
 	bool is_int = false;
@@ -1345,6 +1514,166 @@ void lua_tonumber(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 // Runtime Execution Helpers
 // ==========================================
 
+LuaTask::LuaTask(LuaTask&& other) noexcept
+	: status_(other.status_), results_(std::move(other.results_)), error_(std::move(other.error_)),
+	  handle_(other.handle_), yield_request_(other.yield_request_) {
+	other.handle_ = {};
+	other.yield_request_ = false;
+}
+
+LuaTask& LuaTask::operator=(LuaTask&& other) noexcept {
+	if (this != &other) {
+		reset();
+		status_ = other.status_;
+		results_ = std::move(other.results_);
+		error_ = std::move(other.error_);
+		handle_ = other.handle_;
+		yield_request_ = other.yield_request_;
+		other.handle_ = {};
+		other.yield_request_ = false;
+	}
+	return *this;
+}
+
+LuaTask::~LuaTask() { reset(); }
+
+void LuaTask::reset() noexcept {
+	if (handle_) handle_.destroy();
+	handle_ = {};
+}
+
+LuaTask::Status LuaTask::status() const noexcept {
+	if (!handle_) return status_;
+	if (!handle_.done()) return Status::Suspended;
+	return handle_.promise().error ? Status::Failed : Status::Completed;
+}
+
+bool LuaTask::done() const noexcept {
+	return !handle_ ? status_ != Status::Suspended : handle_.done();
+}
+
+LuaTask::handle_type LuaTask::active_leaf() const noexcept {
+	auto current = handle_;
+	while (current && current.promise().awaiting_child && !current.promise().awaiting_child.done()) {
+		current = current.promise().awaiting_child;
+	}
+	return current;
+}
+
+bool LuaTask::yielded() const noexcept {
+	if (yield_request_) return true;
+	auto leaf = active_leaf();
+	return leaf && leaf.promise().has_yielded;
+}
+
+LuaSmallResults& LuaTask::results() & {
+	return handle_ ? handle_.promise().results : results_;
+}
+
+const LuaSmallResults& LuaTask::results() const & {
+	return handle_ ? handle_.promise().results : results_;
+}
+
+const LuaSmallResults& LuaTask::yielded_results() const {
+	if (yield_request_) return results_;
+	static const LuaSmallResults empty;
+	auto leaf = active_leaf();
+	return leaf && leaf.promise().has_yielded ? leaf.promise().yielded_values : empty;
+}
+
+LuaSmallResults LuaTask::take_results() {
+	rethrow_if_failed();
+	return handle_ ? std::move(handle_.promise().results) : std::move(results_);
+}
+
+void LuaTask::rethrow_if_failed() const {
+	const auto& error = handle_ ? handle_.promise().error : error_;
+	if (error) std::rethrow_exception(error);
+}
+
+void LuaTask::resume(const LuaValue* args, size_t n_args) {
+	if (!handle_ || handle_.done()) return;
+	auto leaf = active_leaf();
+	if (!leaf || leaf.done()) return;
+	auto& promise = leaf.promise();
+	promise.has_yielded = false;
+	promise.yielded_values.clear();
+	if (n_args > 0) promise.resume_values.assign(args, args + n_args);
+	else promise.resume_values.clear();
+	leaf.resume();
+}
+
+void LuaTask::run_synchronously() {
+	while (!done()) {
+		resume();
+		if (yielded()) throw std::runtime_error("attempt to yield across a C-call boundary");
+	}
+	rethrow_if_failed();
+}
+
+void LuaTask::trace(TraceVisitor visitor, void* context) const {
+	if (!visitor) return;
+	auto visit_results = [&](const LuaSmallResults& values) {
+		for (const auto& value : values) visitor(value, context);
+	};
+	if (!handle_) {
+		visit_results(results_);
+		return;
+	}
+	auto current = handle_;
+	while (current) {
+		const auto& promise = current.promise();
+		visit_results(promise.results);
+		visit_results(promise.yielded_values);
+		visit_results(promise.resume_values);
+		for (const auto* roots : promise.frame_roots) {
+			if (roots) visit_results(*roots);
+		}
+		for (const auto* root = promise.frame_value_roots; root; root = root->next()) {
+			visitor(root->value(), context);
+		}
+		if (!promise.awaiting_child || promise.awaiting_child.done()) break;
+		current = promise.awaiting_child;
+	}
+}
+
+LuaTask LuaTask::make_yield(LuaSmallResults values) {
+	LuaTask task(std::move(values));
+	task.status_ = Status::Suspended;
+	task.yield_request_ = true;
+	return task;
+}
+
+LuaTask::RootRegistrationAwaiter LuaTask::register_roots(
+	const LuaSmallResults& first, const LuaSmallResults& second,
+	const LuaSmallResults& third, const LuaSmallResults& fourth) {
+	return RootRegistrationAwaiter{{&first, &second, &third, &fourth}};
+}
+
+LuaTaskAwaiter LuaTask::operator co_await() && { return LuaTaskAwaiter(std::move(*this)); }
+
+std::coroutine_handle<> LuaTaskAwaiter::await_suspend(LuaTask::handle_type parent) noexcept {
+	parent_ = parent;
+	if (task_.yield_request_) {
+		auto& promise = parent.promise();
+		promise.yielded_values = std::move(task_.results_);
+		promise.has_yielded = true;
+		return std::noop_coroutine();
+	}
+	auto child = task_.handle_;
+	child.promise().parent = parent;
+	parent.promise().awaiting_child = child;
+	return child;
+}
+
+LuaSmallResults LuaTaskAwaiter::await_resume() {
+	if (task_.yield_request_) {
+		return parent_ ? std::move(parent_.promise().resume_values) : LuaSmallResults{};
+	}
+	if (parent_) parent_.promise().awaiting_child = {};
+	return task_.take_results();
+}
+
 LuaTask LuaCallable::start(LuaCallContext&, const LuaValue* args, size_t n_args) {
 	try {
 		LuaSmallResults results;
@@ -1360,6 +1689,26 @@ LuaTask lua_call_async(
 	const LuaValue* args, size_t n_args) {
 	if (callable.index() == INDEX_FUNCTION) {
 		return callable.get<LuaCallable*>()->start(context, args, n_args);
+	}
+	if (callable.index() == INDEX_OBJECT) {
+		LuaValue handler = callable.get<LuaObject*>()->get_metamethod(LuaObject::Metamethod::Call);
+		if (handler.index() == INDEX_FUNCTION || handler.index() == INDEX_CFUNCTION) {
+			LuaSmallResults call_args;
+			call_args.reserve(n_args + 1);
+			call_args.push_back(callable);
+			if (n_args != 0) call_args.insert(call_args.end(), args, args + n_args);
+			return lua_call_async(context, handler, call_args.data(), call_args.size());
+		}
+	}
+	if (callable.index() == INDEX_CFUNCTION &&
+		callable.get<LuaCFunction>().ptr == LUA_C_FUNC(coroutine_yield).ptr) {
+		if (!context.continuation_aware) {
+			return LuaTask(std::make_exception_ptr(
+				std::runtime_error("attempt to yield from outside a coroutine")));
+		}
+		LuaSmallResults yielded;
+		if (n_args != 0) yielded.assign(args, args + n_args);
+		return LuaTask::make_yield(std::move(yielded));
 	}
 	try {
 		LuaSmallResults results;

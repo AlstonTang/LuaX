@@ -17,6 +17,7 @@
 #include <atomic>
 #include <climits>
 #include <exception>
+#include <coroutine>
 #include <tuple>
 #include <type_traits>
 
@@ -48,35 +49,135 @@ struct LuaString : public LuaRefCounted {
 };
 
 struct LuaCallContext {
-	// Package 3 will attach the active coroutine frame and continuation policy.
-	// Package 2 keeps synchronous calls source-compatible through this context.
 	bool continuation_aware{false};
 };
 
+class LuaTaskAwaiter;
+class LuaFrameRootRegistration;
+
 class LuaTask {
 public:
+	using TraceVisitor = void (*)(const LuaValue&, void*);
 	enum class Status : unsigned char { Completed, Suspended, Failed };
+	struct promise_type;
+	struct RootRegistrationAwaiter;
+	using handle_type = std::coroutine_handle<promise_type>;
 
 	LuaTask() = default;
 	explicit LuaTask(LuaSmallResults results)
 		: status_(Status::Completed), results_(std::move(results)) {}
 	explicit LuaTask(std::exception_ptr error)
 		: status_(Status::Failed), error_(std::move(error)) {}
+	explicit LuaTask(handle_type handle) : status_(Status::Suspended), handle_(handle) {}
+	LuaTask(const LuaTask&) = delete;
+	LuaTask& operator=(const LuaTask&) = delete;
+	LuaTask(LuaTask&& other) noexcept;
+	LuaTask& operator=(LuaTask&& other) noexcept;
+	~LuaTask();
 
-	[[nodiscard]] Status status() const noexcept { return status_; }
-	[[nodiscard]] bool done() const noexcept { return status_ != Status::Suspended; }
-	LuaSmallResults& results() & { return results_; }
-	const LuaSmallResults& results() const & { return results_; }
-	LuaSmallResults take_results() {
-		if (error_) std::rethrow_exception(error_);
-		return std::move(results_);
-	}
-	void rethrow_if_failed() const { if (error_) std::rethrow_exception(error_); }
+	[[nodiscard]] Status status() const noexcept;
+	[[nodiscard]] bool done() const noexcept;
+	[[nodiscard]] bool yielded() const noexcept;
+	LuaSmallResults& results() &;
+	const LuaSmallResults& results() const &;
+	const LuaSmallResults& yielded_results() const;
+	LuaSmallResults take_results();
+	void rethrow_if_failed() const;
+	void resume(const LuaValue* args = nullptr, size_t n_args = 0);
+	void run_synchronously();
+	void trace(TraceVisitor visitor, void* context) const;
+
+	static LuaTask make_yield(LuaSmallResults values);
+	static RootRegistrationAwaiter register_roots(
+		const LuaSmallResults& first, const LuaSmallResults& second,
+		const LuaSmallResults& third, const LuaSmallResults& fourth);
+	LuaTaskAwaiter operator co_await() &&;
 
 private:
+	friend class LuaTaskAwaiter;
+	handle_type active_leaf() const noexcept;
+	void reset() noexcept;
+
 	Status status_{Status::Completed};
 	LuaSmallResults results_;
 	std::exception_ptr error_;
+	handle_type handle_{};
+	bool yield_request_{false};
+};
+
+struct LuaTask::promise_type {
+	LuaSmallResults results;
+	LuaSmallResults yielded_values;
+	LuaSmallResults resume_values;
+	std::exception_ptr error;
+	handle_type awaiting_child{};
+	std::coroutine_handle<> parent{};
+	const LuaSmallResults* frame_roots[4]{};
+	LuaFrameRootRegistration* frame_value_roots{};
+	bool has_yielded{false};
+
+	LuaTask get_return_object() { return LuaTask(handle_type::from_promise(*this)); }
+	std::suspend_always initial_suspend() const noexcept { return {}; }
+	struct FinalAwaiter {
+		bool await_ready() const noexcept { return false; }
+		std::coroutine_handle<> await_suspend(handle_type handle) const noexcept {
+			return handle.promise().parent ? handle.promise().parent : std::noop_coroutine();
+		}
+		void await_resume() const noexcept {}
+	};
+	FinalAwaiter final_suspend() const noexcept { return {}; }
+	void return_value(LuaSmallResults value) { results = std::move(value); }
+	void unhandled_exception() noexcept { error = std::current_exception(); }
+};
+
+struct LuaTask::RootRegistrationAwaiter {
+	const LuaSmallResults* roots[4];
+	mutable promise_type* promise{};
+	bool await_ready() const noexcept { return false; }
+	handle_type await_suspend(handle_type handle) const noexcept {
+		promise = &handle.promise();
+		for (size_t index = 0; index < 4; ++index) {
+			handle.promise().frame_roots[index] = roots[index];
+		}
+		return handle;
+	}
+	promise_type& await_resume() const noexcept { return *promise; }
+};
+
+class LuaFrameRootRegistration {
+public:
+	LuaFrameRootRegistration(LuaTask::promise_type& owner, const LuaValue& value) noexcept
+		: owner_(&owner), value_(&value), next_(owner.frame_value_roots) {
+		owner.frame_value_roots = this;
+	}
+	LuaFrameRootRegistration(const LuaFrameRootRegistration&) = delete;
+	LuaFrameRootRegistration& operator=(const LuaFrameRootRegistration&) = delete;
+	~LuaFrameRootRegistration() {
+		if (!owner_) return;
+		auto** link = &owner_->frame_value_roots;
+		while (*link && *link != this) link = &(*link)->next_;
+		if (*link == this) *link = next_;
+	}
+
+	const LuaValue& value() const noexcept { return *value_; }
+	const LuaFrameRootRegistration* next() const noexcept { return next_; }
+
+private:
+	LuaTask::promise_type* owner_;
+	const LuaValue* value_;
+	LuaFrameRootRegistration* next_;
+};
+
+class LuaTaskAwaiter {
+public:
+	explicit LuaTaskAwaiter(LuaTask task) : task_(std::move(task)) {}
+	bool await_ready() const noexcept { return !task_.yield_request_ && task_.done(); }
+	std::coroutine_handle<> await_suspend(LuaTask::handle_type parent) noexcept;
+	LuaSmallResults await_resume();
+
+private:
+	LuaTask task_;
+	LuaTask::handle_type parent_{};
 };
 
 struct LuaRecursiveCallCell : LuaRefCounted {
@@ -194,14 +295,20 @@ public:
 // Virtual Base Class for all callable entities (Functions, Closures, C++ built-ins)
 struct LuaCallable : public LuaRefCounted {
 	virtual ~LuaCallable() = default;
+	virtual void trace(LuaClosureEnvironment::TraceVisitor, void*) const {}
 	void* operator new(std::size_t size) {
-		void* result = LuaObjectPool::allocate(size);
+		// Generated callable types have compiler-dependent closure layouts. Keep
+		// them on the global fallback until Package 6 supplies allocation headers
+		// that make cross-size-class reclamation unambiguous.
+		void* result = ::operator new(size);
+		luax_alloc_stats::record_size_allocate(LuaObjectPool::BUCKET_COUNT, size);
 		luax_alloc_stats::record_object_allocate(LuaAllocObjectType::Callable, size);
 		return result;
 	}
 	void operator delete(void* ptr, std::size_t size) noexcept {
 		luax_alloc_stats::record_object_deallocate(LuaAllocObjectType::Callable);
-		LuaObjectPool::deallocate(ptr, size);
+		luax_alloc_stats::record_size_deallocate(LuaObjectPool::BUCKET_COUNT);
+		::operator delete(ptr);
 	}
 	
 	// Core signature for variadic/multi-return calls
@@ -238,6 +345,164 @@ struct LuaLambdaCallable final : public LuaCallable {
 	}
 };
 
+// Resumable callables copy their arguments into the coroutine frame before the
+// first suspension. The synchronous entry point remains available as a strict
+// compatibility adapter and rejects an attempted yield.
+template <typename F>
+struct LuaAsyncCallable final : public LuaCallable {
+	F func;
+	LuaClosureEnvironment* environment{nullptr};
+	explicit LuaAsyncCallable(F value, LuaClosureEnvironment* roots = nullptr)
+		: func(std::move(value)), environment(roots) {
+		if (environment) environment->retain();
+	}
+	~LuaAsyncCallable() override { if (environment) environment->release(); }
+	void trace(LuaClosureEnvironment::TraceVisitor visitor, void* context) const override {
+		if (environment) environment->trace(visitor, context);
+	}
+
+	LuaTask start(LuaCallContext& context, const LuaValue* args, size_t n_args) override {
+		LuaSmallResults owned_args;
+		if (n_args != 0) owned_args.assign(args, args + n_args);
+		return func(context, std::move(owned_args));
+	}
+
+	void call(const LuaValue* args, size_t n_args, LuaValueVector& out) override {
+		LuaCallContext context;
+		auto task = start(context, args, n_args);
+		task.run_synchronously();
+		out = task.take_results();
+	}
+};
+
+template <typename F>
+inline LuaCallable* make_lua_async_callable(F&& f) {
+	return new LuaAsyncCallable<std::decay_t<F>>(std::forward<F>(f));
+}
+
+template <typename F, typename Environment>
+inline LuaCallable* make_lua_async_callable(
+	F&& f, const LuaIntrusivePtr<Environment>& environment) {
+	return new LuaAsyncCallable<std::decay_t<F>>(
+		std::forward<F>(f), environment.get());
+}
+
+template <typename AsyncF, typename SyncF>
+struct LuaGeneratedAsyncCallable : LuaCallable {
+	AsyncF async_func;
+	SyncF sync_func;
+	LuaClosureEnvironment* environment{nullptr};
+
+	LuaGeneratedAsyncCallable(
+		AsyncF async_value, SyncF sync_value, LuaClosureEnvironment* roots = nullptr)
+		: async_func(std::move(async_value)), sync_func(std::move(sync_value)), environment(roots) {
+		if (environment) environment->retain();
+	}
+	~LuaGeneratedAsyncCallable() override { if (environment) environment->release(); }
+
+	LuaTask start(LuaCallContext& context, const LuaValue* args, size_t n_args) override {
+		LuaSmallResults owned_args;
+		if (n_args != 0) owned_args.assign(args, args + n_args);
+		return async_func(context, std::move(owned_args));
+	}
+	void call(const LuaValue* args, size_t n_args, LuaValueVector& out) override {
+		sync_func(args, n_args, out);
+	}
+	void trace(LuaClosureEnvironment::TraceVisitor visitor, void* context) const override {
+		if (environment) environment->trace(visitor, context);
+	}
+};
+
+template <size_t Arity, typename AsyncF, typename SyncF, typename SpecF>
+struct LuaGeneratedAsyncSpecializedCallable;
+
+template <typename AsyncF, typename SyncF, typename SpecF>
+struct LuaGeneratedAsyncSpecializedCallable<0, AsyncF, SyncF, SpecF> final
+	: LuaGeneratedAsyncCallable<AsyncF, SyncF> {
+	using Base = LuaGeneratedAsyncCallable<AsyncF, SyncF>;
+	SpecF spec;
+	LuaGeneratedAsyncSpecializedCallable(AsyncF a, SyncF s, SpecF p, LuaClosureEnvironment* roots)
+		: Base(std::move(a), std::move(s), roots), spec(std::move(p)) {}
+	LuaValue call0(LuaValueVector&) override { return spec(); }
+	LuaValue call0() override { return spec(); }
+	void call0_discard() override { (void)spec(); }
+};
+
+template <typename AsyncF, typename SyncF, typename SpecF>
+struct LuaGeneratedAsyncSpecializedCallable<1, AsyncF, SyncF, SpecF> final
+	: LuaGeneratedAsyncCallable<AsyncF, SyncF> {
+	using Base = LuaGeneratedAsyncCallable<AsyncF, SyncF>;
+	SpecF spec;
+	LuaGeneratedAsyncSpecializedCallable(AsyncF a, SyncF s, SpecF p, LuaClosureEnvironment* roots)
+		: Base(std::move(a), std::move(s), roots), spec(std::move(p)) {}
+	LuaValue call1(LuaValueVector&, const LuaValue& a1) override { return spec(a1); }
+	LuaValue call1(const LuaValue& a1) override { return spec(a1); }
+	void call1_discard(const LuaValue& a1) override { (void)spec(a1); }
+};
+
+template <typename AsyncF, typename SyncF, typename SpecF>
+struct LuaGeneratedAsyncSpecializedCallable<2, AsyncF, SyncF, SpecF> final
+	: LuaGeneratedAsyncCallable<AsyncF, SyncF> {
+	using Base = LuaGeneratedAsyncCallable<AsyncF, SyncF>;
+	SpecF spec;
+	LuaGeneratedAsyncSpecializedCallable(AsyncF a, SyncF s, SpecF p, LuaClosureEnvironment* roots)
+		: Base(std::move(a), std::move(s), roots), spec(std::move(p)) {}
+	LuaValue call2(LuaValueVector&, const LuaValue& a1, const LuaValue& a2) override { return spec(a1, a2); }
+	LuaValue call2(const LuaValue& a1, const LuaValue& a2) override { return spec(a1, a2); }
+	void call2_discard(const LuaValue& a1, const LuaValue& a2) override { (void)spec(a1, a2); }
+};
+
+template <typename AsyncF, typename SyncF, typename SpecF>
+struct LuaGeneratedAsyncSpecializedCallable<3, AsyncF, SyncF, SpecF> final
+	: LuaGeneratedAsyncCallable<AsyncF, SyncF> {
+	using Base = LuaGeneratedAsyncCallable<AsyncF, SyncF>;
+	SpecF spec;
+	LuaGeneratedAsyncSpecializedCallable(AsyncF a, SyncF s, SpecF p, LuaClosureEnvironment* roots)
+		: Base(std::move(a), std::move(s), roots), spec(std::move(p)) {}
+	LuaValue call3(LuaValueVector&, const LuaValue& a1, const LuaValue& a2, const LuaValue& a3) override {
+		return spec(a1, a2, a3);
+	}
+	LuaValue call3(const LuaValue& a1, const LuaValue& a2, const LuaValue& a3) override {
+		return spec(a1, a2, a3);
+	}
+	void call3_discard(const LuaValue& a1, const LuaValue& a2, const LuaValue& a3) override {
+		(void)spec(a1, a2, a3);
+	}
+};
+
+template <typename AsyncF, typename SyncF>
+inline LuaCallable* make_lua_generated_async_callable(AsyncF&& async_func, SyncF&& sync_func) {
+	return new LuaGeneratedAsyncCallable<std::decay_t<AsyncF>, std::decay_t<SyncF>>(
+		std::forward<AsyncF>(async_func), std::forward<SyncF>(sync_func));
+}
+
+template <size_t Arity, typename AsyncF, typename SyncF, typename SpecF>
+inline LuaCallable* make_lua_generated_async_callable(
+	AsyncF&& async_func, SyncF&& sync_func, SpecF&& spec_func) {
+	return new LuaGeneratedAsyncSpecializedCallable<Arity,
+		std::decay_t<AsyncF>, std::decay_t<SyncF>, std::decay_t<SpecF>>(
+		std::forward<AsyncF>(async_func), std::forward<SyncF>(sync_func),
+		std::forward<SpecF>(spec_func), nullptr);
+}
+
+template <typename AsyncF, typename SyncF, typename Environment>
+inline LuaCallable* make_lua_generated_async_callable(
+	AsyncF&& async_func, SyncF&& sync_func,
+	const LuaIntrusivePtr<Environment>& environment) {
+	return new LuaGeneratedAsyncCallable<std::decay_t<AsyncF>, std::decay_t<SyncF>>(
+		std::forward<AsyncF>(async_func), std::forward<SyncF>(sync_func), environment.get());
+}
+
+template <size_t Arity, typename AsyncF, typename SyncF, typename SpecF, typename Environment>
+inline LuaCallable* make_lua_generated_async_callable(
+	AsyncF&& async_func, SyncF&& sync_func, SpecF&& spec_func,
+	const LuaIntrusivePtr<Environment>& environment) {
+	return new LuaGeneratedAsyncSpecializedCallable<Arity,
+		std::decay_t<AsyncF>, std::decay_t<SyncF>, std::decay_t<SpecF>>(
+		std::forward<AsyncF>(async_func), std::forward<SyncF>(sync_func),
+		std::forward<SpecF>(spec_func), environment.get());
+}
+
 template <size_t Arity, typename Environment>
 struct LuaEnvironmentCallable final : public LuaCallable {
 	LuaIntrusivePtr<Environment> environment;
@@ -245,6 +510,9 @@ struct LuaEnvironmentCallable final : public LuaCallable {
 		: environment(std::move(value)) {}
 	void call(const LuaValue* args, size_t n, LuaValueVector& out) override {
 		environment->invoke(args, n, out);
+	}
+	void trace(LuaClosureEnvironment::TraceVisitor visitor, void* context) const override {
+		environment->trace(visitor, context);
 	}
 
 	LuaValue invoke_one(const LuaValue* args, size_t n) {
@@ -471,6 +739,19 @@ private:
 // metatable changes invalidate it; ordinary value overwrites preserve the slot.
 inline LuaObject* get_object(const LuaValue& value);
 LuaValue lua_get_member(const LuaValue& base, const LuaValue& key);
+LuaTask lua_get_member_async(
+	LuaCallContext& context, LuaValue base, LuaValue key, int depth = 0);
+LuaTask lua_set_member_async(
+	LuaCallContext& context, LuaValue base, LuaValue key, LuaValue value, int depth = 0);
+enum class LuaAsyncBinaryOp : unsigned char {
+	Add, Sub, Mul, Div, IDiv, Mod, Pow, Concat,
+	Eq, Ne, Lt, Gt, Le, Ge,
+};
+enum class LuaAsyncUnaryOp : unsigned char { Neg, Len };
+LuaTask lua_binary_operation_async(
+	LuaCallContext& context, LuaAsyncBinaryOp operation, LuaValue left, LuaValue right);
+LuaTask lua_unary_operation_async(
+	LuaCallContext& context, LuaAsyncUnaryOp operation, LuaValue value);
 
 struct LuaMemberCache {
 	LuaValue key;
