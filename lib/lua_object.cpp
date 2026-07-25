@@ -9,15 +9,326 @@
 #include <charconv>
 #include <deque>
 #include "coroutine.hpp" // Ensure full definition of LuaCoroutine is available
+#include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 
 static std::atomic<uint64_t> next_layout_version{1};
 
+void LuaRefCounted::release_slow(std::uint32_t remaining) const {
+	if ((remaining & REF_COUNT_MASK) == 0) {
+		delete this;
+	} else {
+		luax_gc_buffer(const_cast<LuaRefCounted*>(this));
+	}
+}
+
+namespace {
+
+struct LuaGCState {
+	std::mutex mutex;
+	std::unordered_set<LuaRefCounted*> objects;
+	std::unordered_set<LuaRefCounted*> candidates;
+	std::size_t allocated_bytes{0};
+	bool running{true};
+	bool collecting{false};
+};
+
+LuaGCState& gc_state() {
+	static LuaGCState state;
+	return state;
+}
+
+std::size_t collect_nodes(const std::vector<LuaRefCounted*>& nodes) {
+	if (nodes.empty()) return 0;
+
+	std::unordered_map<LuaRefCounted*, std::size_t> indices;
+	indices.reserve(nodes.size());
+	for (std::size_t index = 0; index < nodes.size(); ++index) {
+		indices.emplace(nodes[index], index);
+	}
+
+	std::vector<std::vector<std::size_t>> edges(nodes.size());
+	std::vector<int> incoming(nodes.size(), 0);
+	struct TraceContext {
+		const std::unordered_map<LuaRefCounted*, std::size_t>* indices;
+		std::vector<std::vector<std::size_t>>* edges;
+		std::vector<int>* incoming;
+		std::size_t source;
+	};
+	for (std::size_t source = 0; source < nodes.size(); ++source) {
+		TraceContext context{&indices, &edges, &incoming, source};
+		nodes[source]->gc_trace([](LuaRefCounted* target, void* opaque) {
+			if (!target) return;
+			auto& context = *static_cast<TraceContext*>(opaque);
+			const auto found = context.indices->find(target);
+			if (found == context.indices->end()) return;
+			context.edges->at(context.source).push_back(found->second);
+			++context.incoming->at(found->second);
+		}, &context);
+	}
+
+	std::vector<unsigned char> reachable(nodes.size(), 0);
+	std::vector<std::size_t> work;
+	for (std::size_t index = 0; index < nodes.size(); ++index) {
+		const int references = nodes[index]->get_ref_count();
+		// A zero-count registered object is owned through a raw construction or
+		// embedding pointer. It is not a candidate until it has participated in
+		// retained container edges and later received a nonzero decrement.
+		if (references == 0 || references > incoming[index]) {
+			reachable[index] = 1;
+			work.push_back(index);
+		}
+	}
+	while (!work.empty()) {
+		const auto source = work.back();
+		work.pop_back();
+		for (const auto target : edges[source]) {
+			if (reachable[target]) continue;
+			reachable[target] = 1;
+			work.push_back(target);
+		}
+	}
+
+	std::vector<LuaRefCounted*> white;
+	for (std::size_t index = 0; index < nodes.size(); ++index) {
+		if (!reachable[index]) white.push_back(nodes[index]);
+	}
+	if (white.empty()) return 0;
+
+	// Collector holds prevent an early edge clear from deleting another white
+	// object before every member of the trial-deletion set has been detached.
+	for (auto* object : white) object->retain();
+	for (auto* object : white) object->gc_clear();
+	for (auto* object : white) object->release();
+	return white.size();
+}
+
+} // namespace
+
+void luax_gc_register(LuaRefCounted* object) {
+	if (!object) return;
+	auto& state = gc_state();
+	std::lock_guard<std::mutex> lock(state.mutex);
+	state.objects.insert(object);
+	object->gc_set_registered(true);
+}
+
+void luax_gc_unregister(LuaRefCounted* object) noexcept {
+	if (!object || !object->gc_is_registered()) return;
+	try {
+		auto& state = gc_state();
+		std::lock_guard<std::mutex> lock(state.mutex);
+		state.candidates.erase(object);
+		state.objects.erase(object);
+		object->gc_set_registered(false);
+	} catch (...) {
+		// Destructors must not throw. A process that cannot lock the collector
+		// during teardown is already unable to perform useful collection work.
+	}
+}
+
+void luax_gc_buffer(LuaRefCounted* object) noexcept {
+	if (!object) return;
+	try {
+		auto& state = gc_state();
+		std::lock_guard<std::mutex> lock(state.mutex);
+		if (!state.collecting && state.running && state.objects.contains(object)) {
+			state.candidates.insert(object);
+			object->gc_set_buffered(true);
+		}
+	} catch (...) {
+		// Candidate buffering is opportunistic; immediate reference-counted
+		// reclamation remains correct if allocation of the buffer fails.
+	}
+}
+
+void luax_gc_allocation_checkpoint(std::size_t bytes) {
+	constexpr std::size_t ALLOCATION_THRESHOLD = 64 * 1024;
+	bool run_step = false;
+	{
+		auto& state = gc_state();
+		std::lock_guard<std::mutex> lock(state.mutex);
+		state.allocated_bytes += bytes;
+		if (state.running && !state.collecting &&
+			state.allocated_bytes >= ALLOCATION_THRESHOLD) {
+			state.allocated_bytes = 0;
+			run_step = true;
+		}
+	}
+	if (run_step) (void)luax_gc_step(64);
+}
+
+std::size_t luax_gc_collect() {
+	auto& state = gc_state();
+	std::vector<LuaRefCounted*> nodes;
+	{
+		std::lock_guard<std::mutex> lock(state.mutex);
+		if (state.collecting) return 0;
+		state.collecting = true;
+		nodes.assign(state.objects.begin(), state.objects.end());
+		for (auto* candidate : state.candidates) candidate->gc_set_buffered(false);
+		state.candidates.clear();
+	}
+
+	std::size_t collected = 0;
+	try {
+		collected = collect_nodes(nodes);
+	} catch (...) {
+		std::lock_guard<std::mutex> lock(state.mutex);
+		state.collecting = false;
+		throw;
+	}
+	{
+		std::lock_guard<std::mutex> lock(state.mutex);
+		state.collecting = false;
+	}
+	return collected;
+}
+
+std::size_t luax_gc_step(std::size_t budget) {
+	if (budget == 0) return 0;
+	auto& state = gc_state();
+	std::vector<LuaRefCounted*> seeds;
+	std::unordered_set<LuaRefCounted*> registered;
+	{
+		std::lock_guard<std::mutex> lock(state.mutex);
+		if (!state.running || state.collecting || state.candidates.empty()) return 0;
+		state.collecting = true;
+		registered = state.objects;
+		for (auto iterator = state.candidates.begin();
+			iterator != state.candidates.end() && seeds.size() < budget;) {
+			(*iterator)->gc_set_buffered(false);
+			if (registered.contains(*iterator)) seeds.push_back(*iterator);
+			iterator = state.candidates.erase(iterator);
+		}
+	}
+
+	std::vector<LuaRefCounted*> nodes;
+	std::unordered_set<LuaRefCounted*> seen;
+	nodes.reserve(budget);
+	for (auto* seed : seeds) {
+		if (seen.insert(seed).second) nodes.push_back(seed);
+	}
+	for (std::size_t cursor = 0; cursor < nodes.size() && nodes.size() < budget; ++cursor) {
+		struct StepContext {
+			const std::unordered_set<LuaRefCounted*>* registered;
+			std::unordered_set<LuaRefCounted*>* seen;
+			std::vector<LuaRefCounted*>* nodes;
+			std::size_t budget;
+		} context{&registered, &seen, &nodes, budget};
+		nodes[cursor]->gc_trace([](LuaRefCounted* target, void* opaque) {
+			auto& context = *static_cast<StepContext*>(opaque);
+			if (!target || context.nodes->size() >= context.budget ||
+				!context.registered->contains(target)) return;
+			if (context.seen->insert(target).second) context.nodes->push_back(target);
+		}, &context);
+	}
+
+	std::size_t collected = 0;
+	try {
+		collected = collect_nodes(nodes);
+	} catch (...) {
+		std::lock_guard<std::mutex> lock(state.mutex);
+		state.collecting = false;
+		throw;
+	}
+	{
+		std::lock_guard<std::mutex> lock(state.mutex);
+		state.collecting = false;
+	}
+	return collected;
+}
+
+std::size_t luax_gc_live_count() noexcept {
+	try {
+		auto& state = gc_state();
+		std::lock_guard<std::mutex> lock(state.mutex);
+		return state.objects.size();
+	} catch (...) {
+		return 0;
+	}
+}
+
+bool luax_gc_is_running() noexcept {
+	try {
+		auto& state = gc_state();
+		std::lock_guard<std::mutex> lock(state.mutex);
+		return state.running;
+	} catch (...) {
+		return false;
+	}
+}
+
+void luax_gc_set_running(bool enabled) noexcept {
+	try {
+		auto& state = gc_state();
+		std::lock_guard<std::mutex> lock(state.mutex);
+		state.running = enabled;
+	} catch (...) {
+	}
+}
+
+void luax_gc_visit_value(
+	const LuaValue& value, LuaGCVisitor visitor, void* context) {
+	if (!visitor) return;
+	switch (value.index()) {
+		case INDEX_OBJECT:
+			visitor(value.get<LuaObject*>(), context);
+			break;
+		case INDEX_FUNCTION:
+			visitor(value.get<LuaCallable*>(), context);
+			break;
+		case INDEX_COROUTINE:
+			visitor(value.get<LuaCoroutine*>(), context);
+			break;
+		default:
+			break;
+	}
+}
+
 LuaObject::LuaObject()
-	: layout_version(next_layout_version.fetch_add(1, std::memory_order_relaxed)), semantic_version(1) {}
+	: layout_version(next_layout_version.fetch_add(1, std::memory_order_relaxed)), semantic_version(1) {
+	luax_gc_register(this);
+}
 
 LuaObject::~LuaObject() {
 	if (metatable) metatable->release();
+}
+
+void LuaObject::gc_trace(LuaGCVisitor visitor, void* context) const {
+	for (const auto& property : small_props) {
+		luax_gc_visit_value(property.first, visitor, context);
+		luax_gc_visit_value(property.second, visitor, context);
+	}
+	if (properties) {
+		for (const auto& property : *properties) {
+			luax_gc_visit_value(property.first, visitor, context);
+			luax_gc_visit_value(property.second, visitor, context);
+		}
+	}
+	for (const auto& value : array_part) {
+		luax_gc_visit_value(value, visitor, context);
+	}
+	if (metamethod_cache) {
+		for (std::size_t index = 0;
+			index < static_cast<std::size_t>(Metamethod::Count); ++index) {
+			if (metamethod_cache->valid_mask & (uint32_t{1} << index)) {
+				luax_gc_visit_value(metamethod_cache->values[index], visitor, context);
+			}
+		}
+	}
+	if (metatable) visitor(metatable, context);
+}
+
+void LuaObject::gc_clear() {
+	small_props.clear();
+	if (properties) properties->clear();
+	array_part.clear();
+	metamethod_cache.reset();
+	auto* previous = metatable;
+	metatable = nullptr;
+	if (previous) previous->release();
 }
 
 const std::string* intern_string_ptr(std::string_view sv);
@@ -214,21 +525,28 @@ const LuaValue& LuaObject::get_metamethod(Metamethod method) {
 		"__index", "__newindex", "__call", "__len", "__add", "__sub", "__mul", "__div",
 		"__idiv", "__mod", "__pow", "__unm", "__eq", "__lt", "__le", "__concat"
 	};
-	auto& entry = metamethod_cache[static_cast<size_t>(method)];
 	if (!metatable) {
-		if (entry.source) entry = {};
-		return entry.value;
+		static const LuaValue nil;
+		return nil;
 	}
-	if (entry.source != metatable || entry.version != metatable->semantic_version) [[unlikely]] {
-		entry.value = metatable->get_prop(names[static_cast<size_t>(method)]);
-		entry.source = metatable;
-		entry.version = metatable->semantic_version;
+	if (!metamethod_cache) metamethod_cache = std::make_unique<MetamethodCacheEntry>();
+	auto& cache = *metamethod_cache;
+	if (cache.source != metatable || cache.version != metatable->semantic_version) [[unlikely]] {
+		cache.source = metatable;
+		cache.version = metatable->semantic_version;
+		cache.valid_mask = 0;
 	}
-	return entry.value;
+	const auto index = static_cast<size_t>(method);
+	const auto bit = uint32_t{1} << index;
+	if ((cache.valid_mask & bit) == 0) {
+		cache.values[index] = metatable->get_prop(names[index]);
+		cache.valid_mask |= bit;
+	}
+	return cache.values[index];
 }
 
 void LuaObject::invalidate_metamethods() {
-	for (auto& entry : metamethod_cache) entry = {};
+	metamethod_cache.reset();
 }
 
 LuaValue LuaMemberCache::get_slow(LuaObject* base) {
@@ -941,7 +1259,9 @@ void append_to_string(const LuaValue& value, std::string& out) {
 		case INDEX_STRING: out.append(value.get<std::string_view>()); break;
 		case INDEX_OBJECT: {
 			char buf[32];
-			int len = snprintf(buf, sizeof(buf), "table: %p", (void*)value.get<LuaObject*>());
+			auto* object = value.get<LuaObject*>();
+			int len = snprintf(buf, sizeof(buf), "%s: %p",
+				object->is_userdata() ? "userdata" : "table", (void*)object);
 			out.append(buf, len);
 			break;
 		}
@@ -971,7 +1291,8 @@ std::string get_lua_type_name(const LuaValue& val) {
 		case INDEX_DOUBLE:
 		case INDEX_INTEGER: return "number";
 		case INDEX_STRING: return "string";
-		case INDEX_OBJECT: return "table";
+		case INDEX_OBJECT:
+			return val.get<LuaObject*>()->is_userdata() ? "userdata" : "table";
 		case INDEX_FUNCTION: return "function";
 		case INDEX_CFUNCTION: return "function";
 		case INDEX_COROUTINE: return "thread";
@@ -1868,7 +2189,34 @@ void lua_dofile(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 
 void lua_collectgarbage(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 	out.clear();
-	out.push_back(LuaValue());
+	const std::string_view option = n_args > 0 && args[0].index() == INDEX_STRING
+		? args[0].get<std::string_view>() : std::string_view("collect");
+	if (option == "collect") {
+		(void)luax_gc_collect();
+		LuaObjectPool::cleanup();
+		out.push_back(LuaValue(0LL));
+	} else if (option == "step") {
+		const auto budget = n_args > 1
+			? static_cast<std::size_t>(std::max(1LL, get_integer(args[1])))
+			: std::size_t{64};
+		out.push_back(LuaValue(luax_gc_step(budget) != 0));
+	} else if (option == "stop") {
+		luax_gc_set_running(false);
+		out.push_back(LuaValue(0LL));
+	} else if (option == "restart") {
+		luax_gc_set_running(true);
+		out.push_back(LuaValue(0LL));
+	} else if (option == "isrunning") {
+		out.push_back(LuaValue(luax_gc_is_running()));
+	} else if (option == "count") {
+		// Report managed container memory approximately in KiB. Package 6 adds
+		// allocator page accounting to make this a complete heap measurement.
+		out.push_back(LuaValue(static_cast<double>(luax_gc_live_count()) *
+			static_cast<double>(sizeof(LuaObject)) / 1024.0));
+	} else {
+		throw std::runtime_error("bad argument #1 to 'collectgarbage' (invalid option '" +
+			std::string(option) + "')");
+	}
 }
 
 thread_local std::deque<LuaValueVector> _func_ret_buf_stack;
@@ -1894,6 +2242,12 @@ void luax_flush_thread_pool() {
 }
 
 void luax_cleanup() {
+	if (_G) {
+		auto* globals = _G;
+		_G = nullptr;
+		globals->release();
+	}
+	(void)luax_gc_collect();
 	LuaObjectPool::cleanup();
 	get_string_pool().clear();
 }

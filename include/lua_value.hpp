@@ -28,6 +28,20 @@ class LuaObject;
 struct LuaCallable;
 class LuaCoroutine;
 struct LuaString;
+class LuaValue;
+class LuaRefCounted;
+
+using LuaGCVisitor = void (*)(LuaRefCounted*, void*);
+void luax_gc_register(LuaRefCounted* object);
+void luax_gc_unregister(LuaRefCounted* object) noexcept;
+void luax_gc_buffer(LuaRefCounted* object) noexcept;
+void luax_gc_allocation_checkpoint(std::size_t bytes);
+std::size_t luax_gc_collect();
+std::size_t luax_gc_step(std::size_t budget = 64);
+std::size_t luax_gc_live_count() noexcept;
+bool luax_gc_is_running() noexcept;
+void luax_gc_set_running(bool enabled) noexcept;
+void luax_gc_visit_value(const LuaValue& value, LuaGCVisitor visitor, void* context);
 
 // Fast C function dispatch type
 typedef void (*LuaCFunctionPtr)(const void*, size_t, void*);
@@ -68,16 +82,41 @@ enum LuaTag : uint64_t {
 };
 
 class LuaRefCounted {
-    mutable int ref_count{0};
+    static constexpr std::uint32_t GC_NO_BUFFER = 0x80000000U;
+    static constexpr std::uint32_t REF_COUNT_MASK = 0x7FFFFFFFU;
+    mutable std::uint32_t ref_state{GC_NO_BUFFER};
+    mutable bool gc_registered_{false};
+    void release_slow(std::uint32_t remaining) const;
 public:
-    virtual ~LuaRefCounted() = default;
-    LUAX_FORCE_INLINE void retain() const { ++ref_count; }
+    virtual ~LuaRefCounted() {
+        if (gc_registered_) luax_gc_unregister(this);
+    }
+    LUAX_FORCE_INLINE void retain() const { ++ref_state; }
     LUAX_FORCE_INLINE void release() const {
-        if (--ref_count == 0) {
-            delete this;
+        const std::uint32_t remaining = --ref_state;
+        if (remaining < GC_NO_BUFFER + 1U) [[unlikely]]
+            release_slow(remaining);
+    }
+    int get_ref_count() const {
+        return static_cast<int>(ref_state & REF_COUNT_MASK);
+    }
+    virtual bool gc_is_container() const noexcept { return false; }
+    virtual void gc_trace(LuaGCVisitor, void*) const {}
+    virtual void gc_clear() {}
+    bool gc_is_buffered() const noexcept { return (ref_state & GC_NO_BUFFER) != 0; }
+    void gc_set_buffered(bool value) const noexcept {
+        if (value) ref_state |= GC_NO_BUFFER;
+        else if (gc_registered_) ref_state &= ~GC_NO_BUFFER;
+    }
+    bool gc_is_registered() const noexcept { return gc_registered_; }
+    void gc_set_registered(bool value) const noexcept {
+        gc_registered_ = value;
+        if (value) {
+            ref_state &= ~GC_NO_BUFFER;
+        } else {
+            ref_state |= GC_NO_BUFFER;
         }
     }
-    int get_ref_count() const { return ref_count; }
 };
 
 class LuaValue {

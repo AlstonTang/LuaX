@@ -31,6 +31,11 @@ LuaX is a transpiler that converts Lua 5.4 source code into C++20, allowing you 
 	    boundary. Resumable callbacks must use the continuation-aware
 	    `LuaCallable::start(...)` interface.
 *   **Standalone Executables**: Compiles your Lua scripts directly into native binaries.
+*   **Managed Memory**: Intrusive reference counting immediately reclaims
+    acyclic objects, while deferred trial deletion collects unreachable cycles
+    involving tables, metatables, closures, userdata, and suspended coroutine
+    frames. Table properties use compact open-addressed storage, and metamethod
+    cache storage is allocated only when a table has a metatable.
 
 ## Prerequisites
 
@@ -89,7 +94,10 @@ LuaX works by traversing the Lua AST (Abstract Syntax Tree) and generating equiv
 
 *   **`debug` Library**: Not implemented.
 *   **Dynamic Loading**: `load`, `loadfile`, and `dofile` are not supported because the C++ code is compiled ahead-of-time. Use `require` for static dependencies.
-*   **Garbage Collection**: The runtime currently uses intrusive reference counting and managed closure environments. Cycle collection is not implemented yet, so unreachable reference cycles can remain live until the process exits.
+*   **Garbage Collection**: Cycle collection is incremental and
+    allocation-threshold driven, with `collectgarbage("collect")` available for
+    a full pass. It is deliberately a hybrid collector rather than a complete
+    tracing-GC replacement.
 *   **Speed**: Mostly faster depending on what you are trying to do, but there may be some edge cases where the transpiler/runtime just don't handle it well.
 
 ### Build System Philosophy

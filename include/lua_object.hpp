@@ -5,12 +5,12 @@
 #include <string_view>
 #include <utility>
 #include <vector>
-#include <unordered_map>
 #include <memory>
 #include <functional>
 #include <stdexcept>
 #include "lua_value.hpp"
 #include "pool_allocator.hpp"
+#include "flat_lua_map.hpp"
 #include <cmath>
 #include <algorithm>
 #include <iostream>
@@ -38,6 +38,7 @@ struct LuaString : public LuaRefCounted {
     LuaString(std::string_view s) : str(s) {}
 
     void* operator new(std::size_t size) {
+		luax_gc_allocation_checkpoint(size);
 		void* result = LuaObjectPool::allocate(size);
 		luax_alloc_stats::record_object_allocate(LuaAllocObjectType::String, size);
 		return result;
@@ -86,6 +87,7 @@ public:
 	void resume(const LuaValue* args = nullptr, size_t n_args = 0);
 	void run_synchronously();
 	void trace(TraceVisitor visitor, void* context) const;
+	void clear() noexcept { reset(); }
 
 	static LuaTask make_yield(LuaSmallResults values);
 	static RootRegistrationAwaiter register_roots(
@@ -181,8 +183,14 @@ private:
 };
 
 struct LuaRecursiveCallCell : LuaRefCounted {
+	LuaRecursiveCallCell() { luax_gc_register(this); }
 	LuaValue callable;
 	LuaValue get() const { return callable; }
+	bool gc_is_container() const noexcept override { return true; }
+	void gc_trace(LuaGCVisitor visitor, void* context) const override {
+		luax_gc_visit_value(callable, visitor, context);
+	}
+	void gc_clear() override { callable = LuaValue(); }
 };
 
 template <typename T>
@@ -215,6 +223,10 @@ public:
 	T* get() const noexcept { return value_; }
 	T* operator->() const noexcept { return value_; }
 	explicit operator bool() const noexcept { return value_ != nullptr; }
+	void reset() noexcept {
+		release();
+		value_ = nullptr;
+	}
 
 private:
 	void retain() { if (value_) value_->retain(); }
@@ -230,13 +242,16 @@ LuaIntrusivePtr<T> make_lua_intrusive(Args&&... args) {
 class LuaClosureEnvironment : public LuaRefCounted {
 public:
 	using TraceVisitor = void (*)(const LuaValue&, void*);
+	LuaClosureEnvironment() { luax_gc_register(this); }
 	void* operator new(std::size_t size) {
+		luax_gc_allocation_checkpoint(size);
 		return ::operator new(size);
 	}
 	void operator delete(void* ptr, std::size_t size) noexcept {
 		::operator delete(ptr, size);
 	}
 	virtual void trace(TraceVisitor, void*) const {}
+	bool gc_is_container() const noexcept override { return true; }
 	~LuaClosureEnvironment() override = default;
 };
 
@@ -256,6 +271,16 @@ public:
 			(trace_one(value, visitor, context), ...);
 		}, values);
 	}
+	void gc_trace(LuaGCVisitor visitor, void* context) const override {
+		std::apply([&](const auto&... value) {
+			(gc_trace_one(value, visitor, context), ...);
+		}, values);
+	}
+	void gc_clear() override {
+		std::apply([](auto&... value) {
+			(gc_clear_one(value), ...);
+		}, values);
+	}
 	std::tuple<Values...> values;
 
 private:
@@ -266,6 +291,24 @@ private:
 			visitor(value, context);
 		} else if constexpr (std::is_same_v<Value, LuaIntrusivePtr<LuaRecursiveCallCell>>) {
 			if (value) visitor(value->callable, context);
+		}
+	}
+	template <typename T>
+	static void gc_trace_one(const T& value, LuaGCVisitor visitor, void* context) {
+		using Value = std::remove_cvref_t<T>;
+		if constexpr (std::is_same_v<Value, LuaValue>) {
+			luax_gc_visit_value(value, visitor, context);
+		} else if constexpr (std::is_same_v<Value, LuaIntrusivePtr<LuaRecursiveCallCell>>) {
+			if (value) visitor(value.get(), context);
+		}
+	}
+	template <typename T>
+	static void gc_clear_one(T& value) {
+		using Value = std::remove_cvref_t<T>;
+		if constexpr (std::is_same_v<Value, LuaValue>) {
+			value = LuaValue();
+		} else if constexpr (std::is_same_v<Value, LuaIntrusivePtr<LuaRecursiveCallCell>>) {
+			value.reset();
 		}
 	}
 };
@@ -294,9 +337,12 @@ public:
 
 // Virtual Base Class for all callable entities (Functions, Closures, C++ built-ins)
 struct LuaCallable : public LuaRefCounted {
+	LuaCallable() { luax_gc_register(this); }
 	virtual ~LuaCallable() = default;
 	virtual void trace(LuaClosureEnvironment::TraceVisitor, void*) const {}
+	bool gc_is_container() const noexcept override { return true; }
 	void* operator new(std::size_t size) {
+		luax_gc_allocation_checkpoint(size);
 		// Generated callable types have compiler-dependent closure layouts. Keep
 		// them on the global fallback until Package 6 supplies allocation headers
 		// that make cross-size-class reclamation unambiguous.
@@ -330,15 +376,43 @@ struct LuaCallable : public LuaRefCounted {
 	virtual void call3_discard(const LuaValue& a1, const LuaValue& a2, const LuaValue& a3);
 };
 
+struct LuaRootedCallable : LuaCallable {
+	explicit LuaRootedCallable(LuaClosureEnvironment* environment = nullptr)
+		: environment_(environment) {
+		if (environment_) environment_->retain();
+	}
+	~LuaRootedCallable() override {
+		if (environment_) environment_->release();
+	}
+	void trace(LuaClosureEnvironment::TraceVisitor visitor, void* context) const override {
+		if (environment_) environment_->trace(visitor, context);
+	}
+	void gc_trace(LuaGCVisitor visitor, void* context) const override {
+		if (environment_) visitor(environment_, context);
+	}
+	void gc_clear() override {
+		auto* environment = environment_;
+		environment_ = nullptr;
+		if (environment) environment->release();
+	}
+
+protected:
+	LuaClosureEnvironment* closure_environment() const noexcept { return environment_; }
+
+private:
+	LuaClosureEnvironment* environment_{nullptr};
+};
+
 LuaTask lua_call_async(
 	LuaCallContext& context, const LuaValue& callable,
 	const LuaValue* args = nullptr, size_t n_args = 0);
 
 // Generic template to wrap ANY lambda/callable without std::function overhead
 template <typename F>
-struct LuaLambdaCallable final : public LuaCallable {
+struct LuaLambdaCallable final : public LuaRootedCallable {
 	F func;
-	LuaLambdaCallable(F&& f) : func(std::forward<F>(f)) {}
+	LuaLambdaCallable(F&& f, LuaClosureEnvironment* roots = nullptr)
+		: LuaRootedCallable(roots), func(std::forward<F>(f)) {}
 
 	void call(const LuaValue* args, size_t n_args, LuaValueVector& out_result) override {
 		func(args, n_args, out_result);
@@ -349,17 +423,10 @@ struct LuaLambdaCallable final : public LuaCallable {
 // first suspension. The synchronous entry point remains available as a strict
 // compatibility adapter and rejects an attempted yield.
 template <typename F>
-struct LuaAsyncCallable final : public LuaCallable {
+struct LuaAsyncCallable final : public LuaRootedCallable {
 	F func;
-	LuaClosureEnvironment* environment{nullptr};
 	explicit LuaAsyncCallable(F value, LuaClosureEnvironment* roots = nullptr)
-		: func(std::move(value)), environment(roots) {
-		if (environment) environment->retain();
-	}
-	~LuaAsyncCallable() override { if (environment) environment->release(); }
-	void trace(LuaClosureEnvironment::TraceVisitor visitor, void* context) const override {
-		if (environment) environment->trace(visitor, context);
-	}
+		: LuaRootedCallable(roots), func(std::move(value)) {}
 
 	LuaTask start(LuaCallContext& context, const LuaValue* args, size_t n_args) override {
 		LuaSmallResults owned_args;
@@ -388,17 +455,14 @@ inline LuaCallable* make_lua_async_callable(
 }
 
 template <typename AsyncF, typename SyncF>
-struct LuaGeneratedAsyncCallable : LuaCallable {
+struct LuaGeneratedAsyncCallable : LuaRootedCallable {
 	AsyncF async_func;
 	SyncF sync_func;
-	LuaClosureEnvironment* environment{nullptr};
 
 	LuaGeneratedAsyncCallable(
 		AsyncF async_value, SyncF sync_value, LuaClosureEnvironment* roots = nullptr)
-		: async_func(std::move(async_value)), sync_func(std::move(sync_value)), environment(roots) {
-		if (environment) environment->retain();
-	}
-	~LuaGeneratedAsyncCallable() override { if (environment) environment->release(); }
+		: LuaRootedCallable(roots),
+		  async_func(std::move(async_value)), sync_func(std::move(sync_value)) {}
 
 	LuaTask start(LuaCallContext& context, const LuaValue* args, size_t n_args) override {
 		LuaSmallResults owned_args;
@@ -407,9 +471,6 @@ struct LuaGeneratedAsyncCallable : LuaCallable {
 	}
 	void call(const LuaValue* args, size_t n_args, LuaValueVector& out) override {
 		sync_func(args, n_args, out);
-	}
-	void trace(LuaClosureEnvironment::TraceVisitor visitor, void* context) const override {
-		if (environment) environment->trace(visitor, context);
 	}
 };
 
@@ -504,20 +565,16 @@ inline LuaCallable* make_lua_generated_async_callable(
 }
 
 template <size_t Arity, typename Environment>
-struct LuaEnvironmentCallable final : public LuaCallable {
-	LuaIntrusivePtr<Environment> environment;
+struct LuaEnvironmentCallable final : public LuaRootedCallable {
 	explicit LuaEnvironmentCallable(LuaIntrusivePtr<Environment> value)
-		: environment(std::move(value)) {}
+		: LuaRootedCallable(value.get()) {}
 	void call(const LuaValue* args, size_t n, LuaValueVector& out) override {
-		environment->invoke(args, n, out);
-	}
-	void trace(LuaClosureEnvironment::TraceVisitor visitor, void* context) const override {
-		environment->trace(visitor, context);
+		static_cast<Environment*>(closure_environment())->invoke(args, n, out);
 	}
 
 	LuaValue invoke_one(const LuaValue* args, size_t n) {
 		LuaSmallResults out;
-		environment->invoke(args, n, out);
+		static_cast<Environment*>(closure_environment())->invoke(args, n, out);
 		return out.empty() ? LuaValue() : std::move(out[0]);
 	}
 	LuaValue call0() override { return invoke_one(nullptr, 0); }
@@ -545,14 +602,22 @@ inline LuaCallable* make_lua_callable(F&& f) {
 	return new LuaEnvironmentCallable<static_cast<size_t>(-1), Environment>(std::move(environment));
 }
 
+template <typename F, typename Environment>
+inline LuaCallable* make_lua_callable(
+	F&& f, const LuaIntrusivePtr<Environment>& environment) {
+	return new LuaLambdaCallable<std::decay_t<F>>(
+		std::forward<F>(f), environment.get());
+}
+
 // Specialized templates for functions with known arity to provide direct overrides
 template <size_t Arity, typename FVar, typename... FExt>
 struct LuaSpecializedCallable;
 
 template <typename FVar, typename F0>
-struct LuaSpecializedCallable<0, FVar, F0> final : public LuaCallable {
+struct LuaSpecializedCallable<0, FVar, F0> final : public LuaRootedCallable {
 	FVar f_var; F0 f0;
-	LuaSpecializedCallable(FVar&& v, F0&& s) : f_var(std::forward<FVar>(v)), f0(std::forward<F0>(s)) {}
+	LuaSpecializedCallable(FVar&& v, F0&& s, LuaClosureEnvironment* roots = nullptr)
+		: LuaRootedCallable(roots), f_var(std::forward<FVar>(v)), f0(std::forward<F0>(s)) {}
 	void call(const LuaValue* args, size_t n, LuaValueVector& out) override { f_var(args, n, out); }
 	LuaValue call0(LuaValueVector& /*out*/) override { return f0(); }
 	LuaValue call0() override { return f0(); }
@@ -560,9 +625,10 @@ struct LuaSpecializedCallable<0, FVar, F0> final : public LuaCallable {
 };
 
 template <typename FVar, typename F1>
-struct LuaSpecializedCallable<1, FVar, F1> final : public LuaCallable {
+struct LuaSpecializedCallable<1, FVar, F1> final : public LuaRootedCallable {
 	FVar f_var; F1 f1;
-	LuaSpecializedCallable(FVar&& v, F1&& s) : f_var(std::forward<FVar>(v)), f1(std::forward<F1>(s)) {}
+	LuaSpecializedCallable(FVar&& v, F1&& s, LuaClosureEnvironment* roots = nullptr)
+		: LuaRootedCallable(roots), f_var(std::forward<FVar>(v)), f1(std::forward<F1>(s)) {}
 	void call(const LuaValue* args, size_t n, LuaValueVector& out) override { f_var(args, n, out); }
 	LuaValue call1(LuaValueVector& /*out*/, const LuaValue& a1) override { return f1(a1); }
 	LuaValue call1(const LuaValue& a1) override { return f1(a1); }
@@ -570,9 +636,10 @@ struct LuaSpecializedCallable<1, FVar, F1> final : public LuaCallable {
 };
 
 template <typename FVar, typename F2>
-struct LuaSpecializedCallable<2, FVar, F2> final : public LuaCallable {
+struct LuaSpecializedCallable<2, FVar, F2> final : public LuaRootedCallable {
 	FVar f_var; F2 f2;
-	LuaSpecializedCallable(FVar&& v, F2&& s) : f_var(std::forward<FVar>(v)), f2(std::forward<F2>(s)) {}
+	LuaSpecializedCallable(FVar&& v, F2&& s, LuaClosureEnvironment* roots = nullptr)
+		: LuaRootedCallable(roots), f_var(std::forward<FVar>(v)), f2(std::forward<F2>(s)) {}
 	void call(const LuaValue* args, size_t n, LuaValueVector& out) override { f_var(args, n, out); }
 	LuaValue call2(LuaValueVector& /*out*/, const LuaValue& a1, const LuaValue& a2) override { return f2(a1, a2); }
 	LuaValue call2(const LuaValue& a1, const LuaValue& a2) override { return f2(a1, a2); }
@@ -580,9 +647,10 @@ struct LuaSpecializedCallable<2, FVar, F2> final : public LuaCallable {
 };
 
 template <typename FVar, typename F3>
-struct LuaSpecializedCallable<3, FVar, F3> final : public LuaCallable {
+struct LuaSpecializedCallable<3, FVar, F3> final : public LuaRootedCallable {
 	FVar f_var; F3 f3;
-	LuaSpecializedCallable(FVar&& v, F3&& s) : f_var(std::forward<FVar>(v)), f3(std::forward<F3>(s)) {}
+	LuaSpecializedCallable(FVar&& v, F3&& s, LuaClosureEnvironment* roots = nullptr)
+		: LuaRootedCallable(roots), f_var(std::forward<FVar>(v)), f3(std::forward<F3>(s)) {}
 	void call(const LuaValue* args, size_t n, LuaValueVector& out) override { f_var(args, n, out); }
 	LuaValue call3(LuaValueVector& /*out*/, const LuaValue& a1, const LuaValue& a2, const LuaValue& a3) override { return f3(a1, a2, a3); }
 	LuaValue call3(const LuaValue& a1, const LuaValue& a2, const LuaValue& a3) override { return f3(a1, a2, a3); }
@@ -592,6 +660,13 @@ struct LuaSpecializedCallable<3, FVar, F3> final : public LuaCallable {
 template <size_t Arity, typename FVar, typename FSpec>
 inline LuaCallable* make_specialized_callable(FVar&& v, FSpec&& s) {
     return new LuaSpecializedCallable<Arity, FVar, FSpec>(std::forward<FVar>(v), std::forward<FSpec>(s));
+}
+
+template <size_t Arity, typename FVar, typename FSpec, typename Environment>
+inline LuaCallable* make_specialized_callable(
+	FVar&& v, FSpec&& s, const LuaIntrusivePtr<Environment>& environment) {
+	return new LuaSpecializedCallable<Arity, FVar, FSpec>(
+		std::forward<FVar>(v), std::forward<FSpec>(s), environment.get());
 }
 
 template <size_t Arity, typename FVar>
@@ -606,6 +681,7 @@ class LuaObject : public LuaRefCounted {
 public:
 	LuaObject();
     void* operator new(std::size_t size) {
+		luax_gc_allocation_checkpoint(size);
 		void* result = LuaObjectPool::allocate(size);
 		luax_alloc_stats::record_object_allocate(LuaAllocObjectType::Table, size);
 		return result;
@@ -620,13 +696,18 @@ public:
 		Unm, Eq, Lt, Le, Concat, Count
 	};
 	struct MetamethodCacheEntry {
-		LuaValue value;
 		LuaObject* source{nullptr};
 		uint64_t version{0};
+		uint32_t valid_mask{0};
+		LuaValue values[static_cast<size_t>(Metamethod::Count)];
 	};
 	struct MetamethodRef { const LuaValue* index; const LuaValue* newindex; };
 	
 	virtual ~LuaObject();
+	virtual bool is_userdata() const noexcept { return false; }
+	bool gc_is_container() const noexcept override { return true; }
+	void gc_trace(LuaGCVisitor visitor, void* context) const override;
+	void gc_clear() override;
 	
 	// Hybrid storage: small vector for few properties, map for many.
 	struct PropPair {
@@ -634,7 +715,7 @@ public:
 		LuaValue second;
 	};
 	std::vector<PropPair, PoolAllocator<PropPair>> small_props;
-	using PropMap = std::unordered_map<LuaValue, LuaValue, LuaValueHash, LuaValueEq, PoolAllocator<std::pair<const LuaValue, LuaValue>>>;
+	using PropMap = LuaFlatMap;
 	std::unique_ptr<PropMap> properties;
 	
 	std::vector<LuaValue, PoolAllocator<LuaValue>> array_part;
@@ -699,8 +780,9 @@ public:
 	void table_insert(const LuaValue& value);
 	void table_insert(long long pos, const LuaValue& value);
 
-	// Metamethod and property cache
-	MetamethodCacheEntry metamethod_cache[static_cast<size_t>(Metamethod::Count)];
+	// Metamethod values live in a lazy sidecar so empty/base tables remain
+	// compact. One source/version pair validates every bit in the cache.
+	std::unique_ptr<MetamethodCacheEntry> metamethod_cache;
 	
 	// Inside class LuaObject:
 	inline MetamethodRef get_cached_metamethods() {
@@ -708,6 +790,9 @@ public:
 	}
 	const LuaValue& get_metamethod(Metamethod method);
 	void invalidate_metamethods();
+	[[nodiscard]] bool has_metamethod_sidecar() const noexcept {
+		return static_cast<bool>(metamethod_cache);
+	}
 	void note_value_mutation() { ++semantic_version; }
 	void note_structural_mutation() { ++layout_version; ++semantic_version; }
 
@@ -731,6 +816,42 @@ public:
 private:
 	// Internal version that tracks depth to prevent Segfaults
 	LuaValue get_item_internal(const LuaValue& key, int depth);
+};
+
+class LuaUserdata final : public LuaObject {
+public:
+	explicit LuaUserdata(std::size_t size = 0, std::size_t user_value_count = 1)
+		: bytes(size), user_values(user_value_count) {}
+	~LuaUserdata() override = default;
+
+	void* operator new(std::size_t size) {
+		luax_gc_allocation_checkpoint(size);
+		void* result = LuaObjectPool::allocate(size);
+		luax_alloc_stats::record_object_allocate(LuaAllocObjectType::Userdata, size);
+		return result;
+	}
+	void operator delete(void* pointer, std::size_t size) noexcept {
+		luax_alloc_stats::record_object_deallocate(LuaAllocObjectType::Userdata);
+		LuaObjectPool::deallocate(pointer, size);
+	}
+
+	bool is_userdata() const noexcept override { return true; }
+	void* data() noexcept { return bytes.data(); }
+	const void* data() const noexcept { return bytes.data(); }
+	std::size_t size() const noexcept { return bytes.size(); }
+	void gc_trace(LuaGCVisitor visitor, void* context) const override {
+		LuaObject::gc_trace(visitor, context);
+		for (const auto& value : user_values) {
+			luax_gc_visit_value(value, visitor, context);
+		}
+	}
+	void gc_clear() override {
+		user_values.clear();
+		LuaObject::gc_clear();
+	}
+
+	std::vector<std::byte, PoolAllocator<std::byte>> bytes;
+	std::vector<LuaValue, PoolAllocator<LuaValue>> user_values;
 };
 
 // Monomorphic cache used by generated literal member-access sites. The slow

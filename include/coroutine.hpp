@@ -48,6 +48,7 @@ public:
 	LuaCoroutine(LuaCallable* f);
 	~LuaCoroutine();
 	void* operator new(std::size_t size) {
+		luax_gc_allocation_checkpoint(size);
 		void* result = LuaObjectPool::allocate(size);
 		luax_alloc_stats::record_object_allocate(LuaAllocObjectType::Coroutine, size);
 		return result;
@@ -63,6 +64,9 @@ public:
 	void resume(const LuaValue* args, size_t n_args, LuaValueVector& out);
 	static void yield(const LuaValue* args, size_t n_args, LuaValueVector& out);
 	void trace(LuaClosureEnvironment::TraceVisitor visitor, void* context) const;
+	bool gc_is_container() const noexcept override { return true; }
+	void gc_trace(LuaGCVisitor visitor, void* context) const override;
+	void gc_clear() override;
 };
 
 extern thread_local LuaCoroutine* current_coroutine;

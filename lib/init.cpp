@@ -124,6 +124,10 @@ static LuaObject* create_initial_global() {
 	
 	globals->set("print", LUA_C_FUNC(lua_print));
 
+	// `_G` is also held in its own table. Keep one explicit external reference
+	// for the raw process-global pointer so cycle collection does not mistake
+	// the self edge for an unreachable cycle.
+	globals->retain();
 	return globals;
 }
 

@@ -1964,10 +1964,12 @@ local function translate_function_body(ctx, node, depth, native_signature)
 	table.sort(captured_names)
 
 	local environment_name = nil
+	local environment_owner_name = nil
 	local direct_capture_names = {}
 	local closure_scope = ctx:save_scope()
 	if #captured_names > 0 then
 		environment_name = "closure_env_" .. ctx:get_unique_id()
+		environment_owner_name = environment_name .. "_owner"
 		local initializers = {}
 		local environment_index = 0
 		for _, name in ipairs(captured_names) do
@@ -2003,10 +2005,12 @@ local function translate_function_body(ctx, node, depth, native_signature)
 			end
 		end
 		if #initializers > 0 then
-			ctx:add_statement("auto " .. environment_name .. " = make_lua_closure_environment(" ..
-				table.concat(initializers, ", ") .. ");\n")
+			ctx:add_statement("auto " .. environment_owner_name .. " = make_lua_closure_environment(" ..
+				table.concat(initializers, ", ") .. ");\n" ..
+				"auto* " .. environment_name .. " = " .. environment_owner_name .. ".get();\n")
 		else
 			environment_name = nil
+			environment_owner_name = nil
 		end
 	end
 
@@ -2214,7 +2218,7 @@ local function translate_function_body(ctx, node, depth, native_signature)
 	ctx:restore_scope(outer_scope)
 	ctx.current_function_fixed_params_count = prev_param_count
 	
-	return var_lambda, spec_lambda, arity, environment_name, sync_lambda
+	return var_lambda, spec_lambda, arity, environment_owner_name, sync_lambda
 end
 
 register_handler("function_expression", function(ctx, node, depth)
@@ -2225,9 +2229,11 @@ register_handler("function_expression", function(ctx, node, depth)
 			(spec_lambda and (", " .. spec_lambda) or "") ..
 			(environment_name and (", " .. environment_name) or "") .. ")"
 	elseif spec_lambda then
-		return "make_specialized_callable<" .. arity .. ">(" .. var_lambda .. ", " .. spec_lambda .. ")"
+		return "make_specialized_callable<" .. arity .. ">(" .. var_lambda .. ", " .. spec_lambda ..
+			(environment_name and (", " .. environment_name) or "") .. ")"
 	else
-		return "make_lua_callable(" .. var_lambda .. ")"
+		return "make_lua_callable(" .. var_lambda ..
+			(environment_name and (", " .. environment_name) or "") .. ")"
 	end
 end)
 
@@ -2277,9 +2283,11 @@ register_handler("function_declaration", function(ctx, node, depth)
 			(spec_lambda and (", " .. spec_lambda) or "") ..
 			(environment_name and (", " .. environment_name) or "") .. ")"
 	elseif spec_lambda then
-		callable_expr = "make_specialized_callable<" .. arity .. ">(" .. var_lambda .. ", " .. spec_lambda .. ")"
+		callable_expr = "make_specialized_callable<" .. arity .. ">(" .. var_lambda .. ", " .. spec_lambda ..
+			(environment_name and (", " .. environment_name) or "") .. ")"
 	else
-		callable_expr = "make_lua_callable(" .. var_lambda .. ")"
+		callable_expr = "make_lua_callable(" .. var_lambda ..
+			(environment_name and (", " .. environment_name) or "") .. ")"
 	end
 	
 	if is_local and func_name then
@@ -2314,9 +2322,11 @@ register_handler("method_declaration", function(ctx, node, depth)
 			(spec_lambda and (", " .. spec_lambda) or "") ..
 			(environment_name and (", " .. environment_name) or "") .. ")"
 	elseif spec_lambda then
-		callable_expr = "make_specialized_callable<" .. arity .. ">(" .. var_lambda .. ", " .. spec_lambda .. ")"
+		callable_expr = "make_specialized_callable<" .. arity .. ">(" .. var_lambda .. ", " .. spec_lambda ..
+			(environment_name and (", " .. environment_name) or "") .. ")"
 	else
-		callable_expr = "make_lua_callable(" .. var_lambda .. ")"
+		callable_expr = "make_lua_callable(" .. var_lambda ..
+			(environment_name and (", " .. environment_name) or "") .. ")"
 	end
 	
 	local prev_stmts = ctx:flush_statements()

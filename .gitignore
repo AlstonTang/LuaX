@@ -24,6 +24,8 @@ test*
 !tests/differential_lua54.lua
 !tests/test_small_results.cpp
 !tests/test_call_foundation.cpp
+!tests/test_cycles.lua
+!tests/test_memory_foundation.cpp
 !benchmarks/
 !benchmarks/**
 

@@ -4,6 +4,7 @@
 thread_local LuaCoroutine* current_coroutine = nullptr;
 
 LuaCoroutine::LuaCoroutine(LuaCallable* f) : func(f) {
+	luax_gc_register(this);
 	if (func) func->retain();
 #if !defined(__linux__)
 	// Start the persistent worker thread
@@ -42,6 +43,30 @@ void LuaCoroutine::trace(
 #if defined(__linux__)
 	root_task.trace(visitor, context);
 #endif
+}
+
+void LuaCoroutine::gc_trace(LuaGCVisitor visitor, void* context) const {
+	if (func) visitor(func, context);
+#if defined(__linux__)
+	struct TraceContext {
+		LuaGCVisitor visitor;
+		void* context;
+	} trace_context{visitor, context};
+	root_task.trace([](const LuaValue& value, void* opaque) {
+		auto& state = *static_cast<TraceContext*>(opaque);
+		luax_gc_visit_value(value, state.visitor, state.context);
+	}, &trace_context);
+#endif
+}
+
+void LuaCoroutine::gc_clear() {
+#if defined(__linux__)
+	root_task.clear();
+#endif
+	auto* previous = func;
+	func = nullptr;
+	if (previous) previous->release();
+	status = Status::DEAD;
 }
 
 #if !defined(__linux__)
@@ -337,7 +362,10 @@ void coroutine_wrap(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 	LuaValueVector res;
 	coroutine_create(args, n_args, res);
 	LuaValue co_val = res[0];
-	out.push_back(LuaValue(make_lua_callable([co_val](const LuaValue* a, size_t n, LuaValueVector& o) {
+	auto environment = make_lua_closure_environment(co_val);
+	auto* roots = environment.get();
+	out.push_back(LuaValue(make_lua_callable([roots](const LuaValue* a, size_t n, LuaValueVector& o) {
+		const LuaValue& co_val = std::get<0>(roots->values);
 		auto co = co_val.get<LuaCoroutine*>();
 		LuaValueVector w_out;
 		co->resume(a, n, w_out);
@@ -354,7 +382,7 @@ void coroutine_wrap(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 		}
 		w_out.erase(w_out.begin());
 		o = std::move(w_out);
-	})));
+	}, environment)));
 }
 
 LuaObject* create_coroutine_library() {

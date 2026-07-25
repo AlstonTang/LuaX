@@ -42,6 +42,20 @@ KiB maximum RSS; the benchmark fixture generated 33,596 bytes and built in
 2.663 seconds. Deterministic self-generation produced 3,878,271 bytes of C++ and
 headers.
 
+The final Package 4 Linux x86-64 gate also used seven measured runs after one
+warm-up. Against a clean Package 3 executable it reported a 1.04268
+non-coroutine geometric-mean ratio (4.27% regression), below the 5% limit. Its
+10,000-yield median was 0.002828 seconds (23.3x faster than the original
+0.0659-second baseline). The allocation workload took 0.046872 seconds and
+reached 4,000 KiB maximum RSS; the benchmark fixture generated 34,196 bytes and
+built in 3.065 seconds. Deterministic self-generation produced 3,899,051 bytes
+of C++ and headers.
+
+Package 4 additionally gates cycle reclamation for self-referential tables,
+recursive closures, metatable cycles, userdata cycles, and suspended coroutine
+frames. The base `LuaObject` is 104 bytes on the supported 64-bit Linux target,
+and an empty table does not allocate a metamethod-cache sidecar.
+
 ## Correctness and toolchain gates
 
 Run these gates before recording new baseline values:
