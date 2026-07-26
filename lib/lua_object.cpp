@@ -13,6 +13,8 @@
 #include <unordered_map>
 #include <unordered_set>
 
+void luax_capi_shutdown() noexcept;
+
 static std::atomic<uint64_t> next_layout_version{1};
 
 void LuaRefCounted::release_slow(std::uint32_t remaining) const {
@@ -2242,6 +2244,7 @@ void luax_flush_thread_pool() {
 }
 
 void luax_cleanup() {
+	luax_capi_shutdown();
 	if (_G) {
 		auto* globals = _G;
 		_G = nullptr;

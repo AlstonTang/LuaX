@@ -26,6 +26,12 @@ test*
 !tests/test_call_foundation.cpp
 !tests/test_cycles.lua
 !tests/test_memory_foundation.cpp
+!tests/capi/**
+!tests/test_capi_compat.cpp
+!tests/cmodule_compat.lua
+!pkgconfig/
+!pkgconfig/**
+!include/luax_capi.hpp
 !benchmarks/
 !benchmarks/**
 

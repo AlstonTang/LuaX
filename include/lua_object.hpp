@@ -818,8 +818,9 @@ private:
 	LuaValue get_item_internal(const LuaValue& key, int depth);
 };
 
-class LuaUserdata final : public LuaObject {
+class LuaUserdata : public LuaObject {
 public:
+	enum class Kind : unsigned char { Full, Light, Thread };
 	explicit LuaUserdata(std::size_t size = 0, std::size_t user_value_count = 1)
 		: bytes(size), user_values(user_value_count) {}
 	~LuaUserdata() override = default;
@@ -835,9 +836,13 @@ public:
 		LuaObjectPool::deallocate(pointer, size);
 	}
 
-	bool is_userdata() const noexcept override { return true; }
-	void* data() noexcept { return bytes.data(); }
-	const void* data() const noexcept { return bytes.data(); }
+	bool is_userdata() const noexcept override { return kind != Kind::Thread; }
+	void* data() noexcept {
+		return kind == Kind::Full ? static_cast<void*>(bytes.data()) : external_pointer;
+	}
+	const void* data() const noexcept {
+		return kind == Kind::Full ? static_cast<const void*>(bytes.data()) : external_pointer;
+	}
 	std::size_t size() const noexcept { return bytes.size(); }
 	void gc_trace(LuaGCVisitor visitor, void* context) const override {
 		LuaObject::gc_trace(visitor, context);
@@ -850,6 +855,8 @@ public:
 		LuaObject::gc_clear();
 	}
 
+	Kind kind{Kind::Full};
+	void* external_pointer{nullptr};
 	std::vector<std::byte, PoolAllocator<std::byte>> bytes;
 	std::vector<LuaValue, PoolAllocator<LuaValue>> user_values;
 };

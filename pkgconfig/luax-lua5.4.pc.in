@@ -1,0 +1,10 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: LuaX Lua 5.4 compatibility
+Description: Lua 5.4 C-module ABI backed by the LuaX runtime
+Version: 5.4.8
+Libs: -L${libdir} -llua5.4
+Cflags: -I${includedir}

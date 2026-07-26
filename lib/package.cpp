@@ -1,11 +1,14 @@
 #include "package.hpp"
+#include "luax_capi.hpp"
 #include "lua_object.hpp"
 #include <string>
+#include <algorithm>
 #include <sstream>
 #include <fstream>
 #include <numeric>
 #include <vector>
 #include <stdexcept>
+#include <filesystem>
 
 // package.searchpath
 void package_searchpath(const LuaValue* args, size_t n_args, LuaValueVector& out) {
@@ -69,13 +72,84 @@ void package_searchpath(const LuaValue* args, size_t n_args, LuaValueVector& out
 
 // package.loadlib
 void package_loadlib(const LuaValue* args, size_t n_args, LuaValueVector& out) {
-	throw std::runtime_error("package.loadlib is not supported in the translated environment.");
+	if (n_args < 2) {
+		throw std::runtime_error("bad argument #1 to 'loadlib' (string expected)");
+	}
+	std::string error;
+	LuaValue loader = luax_capi_loadlib(
+		to_cpp_string(args[0]), to_cpp_string(args[1]), error);
+	if (loader.is_nil()) {
+		out.assign({LuaValue(), LuaValue(error), LuaValue("open")});
+		return;
+	}
+	out.assign({loader});
 }
 
 // Global tables for package.loaded and package.preload
 LuaObject* package_loaded_table = new LuaObject();
 LuaObject* package_preload_table = new LuaObject();
 LuaObject* package_searchers_table = new LuaObject();
+
+void package_preload_searcher(
+	const LuaValue* args, size_t n_args, LuaValueVector& out) {
+	if (n_args == 0) {
+		out.assign({LuaValue("\n\tno module name")});
+		return;
+	}
+	const std::string name = to_cpp_string(args[0]);
+	LuaValue loader = package_preload_table->get_item(name);
+	if (loader.is_nil()) {
+		out.assign({LuaValue("\n\tno field package.preload['" + name + "']")});
+		return;
+	}
+	out.assign({loader, LuaValue(":preload:")});
+}
+
+void package_c_searcher(
+	const LuaValue* args, size_t n_args, LuaValueVector& out) {
+	if (n_args == 0) {
+		out.assign({LuaValue("\n\tno module name")});
+		return;
+	}
+	const std::string name = to_cpp_string(args[0]);
+	std::string transformed = name;
+	std::replace(transformed.begin(), transformed.end(), '.', '/');
+	std::string symbol = "luaopen_" + name;
+	std::replace(symbol.begin(), symbol.end(), '.', '_');
+	const std::string cpath = to_cpp_string(
+		create_package_library()->get_item("cpath"));
+	std::stringstream paths(cpath);
+	std::string pattern;
+	std::string failures;
+	while (std::getline(paths, pattern, ';')) {
+		const auto marker = pattern.find('?');
+		if (marker != std::string::npos)
+			pattern.replace(marker, 1, transformed);
+		if (!std::filesystem::exists(pattern)) {
+			failures += "\n\tno file '" + pattern + "'";
+			continue;
+		}
+		std::string error;
+		LuaValue loader = luax_capi_loadlib(pattern, symbol, error);
+		if (!loader.is_nil()) {
+			out.assign({loader, LuaValue(pattern)});
+			return;
+		}
+		failures += "\n\t" + error;
+	}
+	out.assign({LuaValue(failures)});
+}
+
+void lua_require_module(
+	const LuaValue* args, size_t n_args, LuaValueVector& out) {
+	if (n_args == 0)
+		throw std::runtime_error("bad argument #1 to 'require' (string expected)");
+	out = luax_capi_require(to_cpp_string(args[0]));
+}
+
+LuaSmallResults lua_require_module_value(std::string_view module_name) {
+	return luax_capi_require(std::string(module_name));
+}
 
 LuaObject* create_package_library() {
 	static LuaObject* package_lib;
@@ -102,6 +176,12 @@ LuaObject* create_package_library() {
 	package_lib->set("preload", package_preload_table);
 	package_lib->set("searchers", package_searchers_table);
 	package_lib->set("searchpath", LUA_C_FUNC(package_searchpath));
+	if (package_searchers_table->array_part.empty()) {
+		package_searchers_table->set_item(
+			1LL, LUA_C_FUNC(package_preload_searcher));
+		package_searchers_table->set_item(
+			2LL, LUA_C_FUNC(package_c_searcher));
+	}
 
 	return package_lib;
 }

@@ -103,6 +103,7 @@ static LuaObject* create_initial_global() {
 	globals->set("select", LUA_C_FUNC(lua_select));
 	globals->set("tonumber", LUA_C_FUNC(lua_tonumber));
 	globals->set("warn", LUA_C_FUNC(lua_warn));
+	globals->set("require", LUA_C_FUNC(lua_require_module));
 	
 	globals->set("setmetatable", LUA_C_FUNC(lua_setmetatable));
 	globals->set("getmetatable", LUA_C_FUNC(lua_getmetatable));

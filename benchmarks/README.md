@@ -56,6 +56,20 @@ recursive closures, metatable cycles, userdata cycles, and suspended coroutine
 frames. The base `LuaObject` is 104 bytes on the supported 64-bit Linux target,
 and an empty table does not allocate a metamethod-cache sidecar.
 
+The final Package 5 Linux x86-64 live gate reported a 0.97457
+non-coroutine geometric-mean ratio against a clean Package 4 executable (2.54%
+faster, within the 5% limit). Its 10,000-yield median was 0.003047 seconds
+(21.6x faster than the original baseline). The allocation workload reached
+4,632 KiB maximum RSS; the benchmark fixture generated 34,196 bytes and built
+in 3.222 seconds. Deterministic self-generation produced 3,911,850 bytes of C++
+and headers.
+
+Run `tooling/check_capi_compat.sh` for the Package 5 ABI gate. It builds a C
+fixture once against the host system `liblua5.4.so.0` and once against LuaX,
+loads both through the LuaX shim, exercises the C API and yielding
+continuations, and verifies the SONAME, `LUA_5.4` symbol node, and generated
+executable `$ORIGIN` runpath with `readelf`.
+
 ## Correctness and toolchain gates
 
 Run these gates before recording new baseline values:
@@ -68,6 +82,7 @@ python3 tooling/check_determinism.py --luax ./build/luax
 python3 tooling/check_lua54_differential.py --luax ./build/luax
 python3 tooling/check_lua54_differential.py --luax ./build/luax --sanitize
 python3 tooling/check_lua54_differential.py --luax ./build/luax --alloc-stats
+./tooling/check_capi_compat.sh
 ```
 
 The suite gate compiles every `tests/test_*.lua` program in isolation. It

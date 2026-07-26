@@ -1,5 +1,10 @@
 local CppTranslator = {}
 CppTranslator.__index = CppTranslator
+local dynamic_require_modules = {}
+
+function CppTranslator:mark_dynamic_module(module_name)
+	dynamic_require_modules[module_name] = true
+end
 
 --------------------------------------------------------------------------------
 -- C++ Reserved Keywords
@@ -1100,6 +1105,19 @@ BuiltinCallHandlers["require"] = function(ctx, node, depth, opts)
 	local module_name_node = node[5][2]
 	if module_name_node and module_name_node[1] == "string" then
 		local module_name = module_name_node[2]
+		if dynamic_require_modules[module_name] then
+			local call = "lua_require_module_value(std::string_view(\"" ..
+				escape_cpp_string(module_name) .. "\"))"
+			if opts.discard then
+				ctx:add_statement("(void)" .. call .. ";\n")
+				return ""
+			elseif opts.multiret then
+				ctx:add_statement(ctx:use_ret_buf() .. " = " .. call .. ";\n")
+				return ctx:use_ret_buf()
+			else
+				return "get_return_value(" .. call .. ", 0)", "LuaValue"
+			end
+		end
 		ctx:add_required_module(module_name)
 		local sanitized_module_name = module_name:gsub("%.", "_")
 		

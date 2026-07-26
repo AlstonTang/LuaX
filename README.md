@@ -22,7 +22,8 @@ LuaX is a transpiler that converts Lua 5.4 source code into C++20, allowing you 
 	    until the state-machine runtime is validated there. The removed
 	    `coroutine.create_parallel`/`coroutine.await` extension remains deferred
 	    for a later, stability-focused design.
-	*   `package`: Basic module loading support.
+	*   `package`: Static Lua dependencies plus Linux Lua 5.4 C-module
+	    loading through `package.loadlib`, C searchers, and `package.loaded`.
 *   **C++ Integration**: Generates readable C++ code that uses a custom runtime library (`LuaValue`, `LuaObject`) to emulate Lua's dynamic typing.
 	*	Because the emitted code is C++, it can be much easier to integrate your own custom libraries into this version of Lua.
 	*   Existing `LuaValueVector` callback signatures remain supported. The name now aliases `LuaSmallResults`, with four inline result slots and pooled overflow storage.
@@ -31,6 +32,11 @@ LuaX is a transpiler that converts Lua 5.4 source code into C++20, allowing you 
 	    boundary. Resumable callbacks must use the continuation-aware
 	    `LuaCallable::start(...)` interface.
 *   **Standalone Executables**: Compiles your Lua scripts directly into native binaries.
+*   **Lua 5.4 C Modules (Linux)**: Generated executables ship a versioned
+    `liblua5.4.so.0` beside the executable and use an `$ORIGIN` runtime path.
+    Existing modules linked against the system Lua 5.4 ABI can load unchanged;
+    `lua.h`, `lauxlib.h`, `lualib.h`, `lua.hpp`, CMake install rules, and
+    pkg-config metadata are provided for modules rebuilt against LuaX.
 *   **Managed Memory**: Intrusive reference counting immediately reclaims
     acyclic objects, while deferred trial deletion collects unreachable cycles
     involving tables, metatables, closures, userdata, and suspended coroutine
@@ -93,7 +99,16 @@ LuaX works by traversing the Lua AST (Abstract Syntax Tree) and generating equiv
 ## Limitations
 
 *   **`debug` Library**: Not implemented.
-*   **Dynamic Loading**: `load`, `loadfile`, and `dofile` are not supported because the C++ code is compiled ahead-of-time. Use `require` for static dependencies.
+*   **Runtime Lua Chunks**: `load`, `loadfile`, `dofile`, bytecode loading, and
+    bytecode dumping are unsupported because LuaX is ahead-of-time compiled.
+    These C API entry points return documented errors instead of pretending to
+    accept input. `require` supports translated Lua dependencies and Linux C
+    modules.
+*   **C API Scope**: The core Lua 5.4 module API, continuations, userdata
+    finalization, registry references, and auxlib buffers are supported. Deep
+    debug-hook fidelity and resuming threads created directly with
+    `lua_newthread` are outside the first compatibility release and return
+    neutral values or explicit errors.
 *   **Garbage Collection**: Cycle collection is incremental and
     allocation-threshold driven, with `collectgarbage("collect")` available for
     a full pass. It is deliberately a hybrid collector rather than a complete
@@ -104,9 +119,12 @@ LuaX works by traversing the Lua AST (Abstract Syntax Tree) and generating equiv
 
 LuaX uses two complementary build approaches:
 
-1. **For Development** (CMake): The `CMakeLists.txt` provides IDE tooling support and builds `libluax_runtime.a` for development workflows.
+1. **For Development** (CMake): The root `CMakeLists.txt` builds the versioned
+   Lua 5.4 compatibility runtime and generates installable pkg-config metadata.
 
-2. **For User Programs** (Dynamic Makefile): The transpiler (`src/luax.lua`) dynamically generates a Makefile for each project, making it directory-agnostic and independent of where LuaX is installed.
+2. **For User Programs** (Generated CMake): The transpiler (`src/luax.lua`)
+   generates a CMake project containing translated sources and the compatible
+   runtime library.
 
 This separation ensures that:
 - Users can transpile Lua programs from anywhere without setup

@@ -1,0 +1,6 @@
+LUA_5.4 {
+	global:
+		lua_*;
+		luaL_*;
+		luaopen_*;
+};

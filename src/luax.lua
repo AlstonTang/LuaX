@@ -189,8 +189,17 @@ local function find_dependencies(lua_file_path)
 			if module_name and not builtins[module_name] then
 				local rel_path = module_name:gsub("%.", "/") .. ".lua"
 				local path_from_current = current_dir .. rel_path
-				local dep_path = io.open(path_from_current, "r") and path_from_current or rel_path
-				table.insert(dependencies, {path = dep_path, name = module_name})
+				local current_handle = io.open(path_from_current, "r")
+				local root_handle = not current_handle and io.open(rel_path, "r") or nil
+				if current_handle then
+					current_handle:close()
+					table.insert(dependencies, {path = path_from_current, name = module_name})
+				elseif root_handle then
+					root_handle:close()
+					table.insert(dependencies, {path = rel_path, name = module_name})
+				else
+					cpp_translator:mark_dynamic_module(module_name)
+				end
 			end
 		end
 	end
@@ -208,7 +217,7 @@ local function generate_cmake(output_path, generated_basenames)
 	local lib_cpp_files = {
 		"lib/lua_object.cpp", "lib/math.cpp", "lib/string.cpp", "lib/table.cpp",
 		"lib/os.cpp", "lib/io.cpp", "lib/package.cpp", "lib/utf8.cpp",
-		"lib/init.cpp", "lib/debug.cpp", "lib/coroutine.cpp"
+		"lib/init.cpp", "lib/debug.cpp", "lib/coroutine.cpp", "lib/lua_capi.cpp"
 	}
 
 	local lib_srcs = {}
@@ -233,11 +242,16 @@ local function generate_cmake(output_path, generated_basenames)
 		"include_directories(\"" .. luax_root .. "include\")",
 		"set(LIB_SOURCES " .. table.concat(lib_srcs, "\n    ") .. ")",
 		"set(GEN_SOURCES " .. table.concat(gen_srcs, "\n    ") .. ")",
-		"add_executable(" .. target_name .. " ${LIB_SOURCES} ${GEN_SOURCES})",
+		"add_library(luax_lua54 SHARED ${LIB_SOURCES})",
+		"target_compile_options(luax_lua54 PRIVATE -fno-semantic-interposition)",
+		"target_link_libraries(luax_lua54 PRIVATE dl pthread)",
+		"target_link_options(luax_lua54 PRIVATE \"-Wl,-Bsymbolic-functions\" \"-Wl,--version-script=" .. luax_root .. "tooling/lua54.map\")",
+		"set_target_properties(luax_lua54 PROPERTIES OUTPUT_NAME \"lua5.4\" VERSION \"0.0.0\" SOVERSION \"0\" LIBRARY_OUTPUT_DIRECTORY \"" .. target_dir .. "\")",
+		"add_executable(" .. target_name .. " ${GEN_SOURCES})",
 		enable_lto and ("set_property(TARGET " .. target_name .. " PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)") or "",
 		enable_sanitizers and ("target_link_options(" .. target_name .. " PRIVATE -fsanitize=address,undefined)") or "",
-		"target_link_libraries(" .. target_name .. " stdc++fs)",
-		"set_target_properties(" .. target_name .. " PROPERTIES RUNTIME_OUTPUT_DIRECTORY \"" .. target_dir .. "\")"
+		"target_link_libraries(" .. target_name .. " luax_lua54 stdc++fs dl pthread)",
+		"set_target_properties(" .. target_name .. " PROPERTIES RUNTIME_OUTPUT_DIRECTORY \"" .. target_dir .. "\" BUILD_RPATH \"\\$ORIGIN\" INSTALL_RPATH \"\\$ORIGIN\")"
 	}
 
 	local file = io.open(cmake_path, "w")
