@@ -30,8 +30,13 @@ def run(command: list[str], *, env: dict[str, str] | None = None) -> subprocess.
 
 
 def compile_lua(luax: pathlib.Path, source: pathlib.Path, work: pathlib.Path, name: str) -> tuple[pathlib.Path, float, int]:
-    build_dir = work / f"{name}-build"
-    executable = work / name
+    # Every generated executable has an $ORIGIN Lua 5.4 shim. Keep compared
+    # packages in separate output directories so the later build cannot
+    # overwrite the earlier package's liblua5.4.so.0.
+    output_dir = work / name
+    output_dir.mkdir()
+    build_dir = output_dir / "build"
+    executable = output_dir / "program"
     started = time.perf_counter()
     run([str(luax), str(source), "-b", str(build_dir), "-o", str(executable), "-k"])
     build_seconds = time.perf_counter() - started

@@ -80,6 +80,7 @@ function TranslatorContext:new(translator, for_header, current_module_object_nam
 	ctx.is_main_script = is_main_script
 	ctx.declared_variables = {}
 	ctx.required_modules = {}
+	ctx.required_runtime_headers = {}
 	ctx.module_global_vars = {}
 	ctx.current_function_fixed_params_count = 0
 	ctx.lib_member_caches = {}
@@ -254,6 +255,12 @@ end
 
 function TranslatorContext:add_required_module(module_name)
 	self.required_modules[module_name] = true
+end
+
+function TranslatorContext:add_runtime_header(library_name)
+	if library_name ~= "arg" and library_name ~= "coroutine" then
+		self.required_runtime_headers[library_name] = true
+	end
 end
 
 function TranslatorContext:add_module_global_var(var_name)
@@ -551,6 +558,7 @@ register_handler("identifier", function(ctx, node, depth)
 	elseif node[3] == "false" then
 		return "false", "bool"
 	elseif lua_global_libraries[node[3]] then
+		ctx:add_runtime_header(node[3])
 		if ctx.overrides and ctx.overrides[node[3]] then
 			return "get_object(_G->get(" .. ctx:get_string_cache(node[3]) .. "))"
 		end
@@ -1106,6 +1114,7 @@ BuiltinCallHandlers["require"] = function(ctx, node, depth, opts)
 	if module_name_node and module_name_node[1] == "string" then
 		local module_name = module_name_node[2]
 		if dynamic_require_modules[module_name] then
+			ctx:add_runtime_header("package")
 			local call = "lua_require_module_value(std::string_view(\"" ..
 				escape_cpp_string(module_name) .. "\"))"
 			if opts.discard then
@@ -1154,6 +1163,7 @@ end
 local StringMethodHandlers = {}
 
 local function handle_string_method(method_name, ctx, node, base_node, depth, opts)
+	ctx:add_runtime_header("string")
 	-- The direct runtime helpers intentionally cover only the common signatures.
 	-- Keep optional arguments on the generic ABI so match/find init positions,
 	-- find's plain flag, gsub's limit, and their Lua semantics are preserved.
@@ -1210,6 +1220,11 @@ register_handler("call_expression", function(ctx, node, depth, opts)
 	if func_node[1] == "member_expression" then
 		local base = func_node[5][1]
 		local member = func_node[5][2]
+		if base[1] == "identifier" and lua_global_libraries[base[3]] then
+			ctx:add_runtime_header(base[3])
+		elseif base[1] == "string" then
+			ctx:add_runtime_header("string")
+		end
 		if base[3] == "string" or base[3] == "table" or base[3] == "math" or base[3] == "os" then
 			local handler = BuiltinCallHandlers[base[3] .. "." .. member[3]]
 			if handler then
@@ -3602,14 +3617,15 @@ function CppTranslator:translate_recursive(ast_root, file_name, for_header, curr
 		local sanitized_module_name = module_name:gsub("%.", "_")
 		header = header .. "#include \"" .. sanitized_module_name .. ".hpp\"\n"
 	end
-	header = header .. "#include \"math.hpp\"\n"
-	header = header .. "#include \"string.hpp\"\n"
-	header = header .. "#include \"table.hpp\"\n"
-	header = header .. "#include \"os.hpp\"\n"
-	header = header .. "#include \"io.hpp\"\n"
-	header = header .. "#include \"package.hpp\"\n"
-	header = header .. "#include \"utf8.hpp\"\n"
-	header = header .. "#include \"init.hpp\"\n"
+	local runtime_headers = {}
+	for library_name in pairs(ctx.required_runtime_headers) do
+		runtime_headers[#runtime_headers + 1] = library_name
+	end
+	table.sort(runtime_headers)
+	for _, library_name in ipairs(runtime_headers) do
+		header = header .. "#include \"" .. library_name .. ".hpp\"\n"
+	end
+	if is_main_script then header = header .. "#include \"init.hpp\"\n" end
 	
 	if is_main_script then
 		if for_header then
@@ -3687,14 +3703,15 @@ function CppTranslator:generate_hpp_from_context(ctx, file_name, is_main_script)
 		local sanitized_module_name = module_name:gsub("%.", "_")
 		header = header .. "#include \"" .. sanitized_module_name .. ".hpp\"\n"
 	end
-	header = header .. "#include \"math.hpp\"\n"
-	header = header .. "#include \"string.hpp\"\n"
-	header = header .. "#include \"table.hpp\"\n"
-	header = header .. "#include \"os.hpp\"\n"
-	header = header .. "#include \"io.hpp\"\n"
-	header = header .. "#include \"package.hpp\"\n"
-	header = header .. "#include \"utf8.hpp\"\n"
-	header = header .. "#include \"init.hpp\"\n"
+	local runtime_headers = {}
+	for library_name in pairs(ctx.required_runtime_headers) do
+		runtime_headers[#runtime_headers + 1] = library_name
+	end
+	table.sort(runtime_headers)
+	for _, library_name in ipairs(runtime_headers) do
+		header = header .. "#include \"" .. library_name .. ".hpp\"\n"
+	end
+	if is_main_script then header = header .. "#include \"init.hpp\"\n" end
 
 	if is_main_script then
 		return header .. "\n// Main script header\n"

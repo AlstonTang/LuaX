@@ -86,12 +86,22 @@ void package_loadlib(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 }
 
 // Global tables for package.loaded and package.preload
-LuaObject* package_loaded_table = new LuaObject();
-LuaObject* package_preload_table = new LuaObject();
-LuaObject* package_searchers_table = new LuaObject();
+// Keep these constant-initialized and construct the tables on first use.
+// LTO is otherwise free to reorder dynamic initializers across translation
+// units, including before the initial global environment asks for package.
+LuaObject* package_loaded_table = nullptr;
+LuaObject* package_preload_table = nullptr;
+LuaObject* package_searchers_table = nullptr;
+
+void ensure_package_tables() {
+	if (!package_loaded_table) package_loaded_table = new LuaObject();
+	if (!package_preload_table) package_preload_table = new LuaObject();
+	if (!package_searchers_table) package_searchers_table = new LuaObject();
+}
 
 void package_preload_searcher(
 	const LuaValue* args, size_t n_args, LuaValueVector& out) {
+	ensure_package_tables();
 	if (n_args == 0) {
 		out.assign({LuaValue("\n\tno module name")});
 		return;
@@ -154,6 +164,7 @@ LuaSmallResults lua_require_module_value(std::string_view module_name) {
 LuaObject* create_package_library() {
 	static LuaObject* package_lib;
 	if (package_lib) return package_lib;
+	ensure_package_tables();
 
 	package_lib = new LuaObject();
 	package_lib->set("config", std::string("/\n;\n?\n!\n-\n"));

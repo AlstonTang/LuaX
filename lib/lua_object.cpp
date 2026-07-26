@@ -2211,10 +2211,8 @@ void lua_collectgarbage(const LuaValue* args, size_t n_args, LuaValueVector& out
 	} else if (option == "isrunning") {
 		out.push_back(LuaValue(luax_gc_is_running()));
 	} else if (option == "count") {
-		// Report managed container memory approximately in KiB. Package 6 adds
-		// allocator page accounting to make this a complete heap measurement.
-		out.push_back(LuaValue(static_cast<double>(luax_gc_live_count()) *
-			static_cast<double>(sizeof(LuaObject)) / 1024.0));
+		out.push_back(LuaValue(
+			static_cast<double>(LuaObjectPool::reserved_bytes()) / 1024.0));
 	} else {
 		throw std::runtime_error("bad argument #1 to 'collectgarbage' (invalid option '" +
 			std::string(option) + "')");
@@ -2253,6 +2251,7 @@ void luax_cleanup() {
 	(void)luax_gc_collect();
 	LuaObjectPool::cleanup();
 	get_string_pool().clear();
+	LuaObjectPool::shutdown();
 }
 LuaValue lua_get_member(LuaObject* base, long long key) {
 	if (!base) return LuaValue();

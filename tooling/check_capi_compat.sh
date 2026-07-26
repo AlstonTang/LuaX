@@ -34,11 +34,19 @@ lua5.4 "$repo_root/src/luax.lua" "$repo_root/tests/cmodule_compat.lua" \
 "$work_dir/generated/test_cmodule" "$work_dir/fixture-system.so"
 "$work_dir/generated/test_cmodule" "$work_dir/fixture-luax.so"
 
+lua5.4 "$repo_root/src/luax.lua" "$repo_root/tests/cmodule_compat.lua" \
+	-o "$work_dir/generated-static/test_cmodule" \
+	-b "$work_dir/generated-static/build" -k --static-runtime
+"$work_dir/generated-static/test_cmodule" "$work_dir/fixture-system.so"
+"$work_dir/generated-static/test_cmodule" "$work_dir/fixture-luax.so"
+
 readelf -d "$work_dir/runtime/liblua5.4.so.0.0.0" |
 	grep -q 'Library soname: \[liblua5.4.so.0\]'
 readelf --version-info "$work_dir/runtime/liblua5.4.so.0.0.0" |
 	grep -q 'LUA_5.4'
 readelf -d "$work_dir/generated/test_cmodule" |
 	grep -q 'Library runpath: \[\$ORIGIN'
+readelf --dyn-syms --wide "$work_dir/generated-static/test_cmodule" |
+	grep 'lua_gettop@@LUA_5.4' >/dev/null
 
 echo "Lua 5.4 C module compatibility gate passed"

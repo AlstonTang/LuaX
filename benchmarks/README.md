@@ -43,26 +43,50 @@ KiB maximum RSS; the benchmark fixture generated 33,596 bytes and built in
 headers.
 
 The final Package 4 Linux x86-64 gate also used seven measured runs after one
-warm-up. Against a clean Package 3 executable it reported a 1.04268
-non-coroutine geometric-mean ratio (4.27% regression), below the 5% limit. Its
-10,000-yield median was 0.002828 seconds (23.3x faster than the original
-0.0659-second baseline). The allocation workload took 0.046872 seconds and
-reached 4,000 KiB maximum RSS; the benchmark fixture generated 34,196 bytes and
-built in 3.065 seconds. Deterministic self-generation produced 3,899,051 bytes
-of C++ and headers.
+warm-up. The shim-isolated audit against a clean Package 3 executable reported
+a 0.95908 non-coroutine geometric-mean ratio (4.09% faster, below the 5%
+limit). Its 10,000-yield median was 0.002914 seconds (22.6x faster than the
+original 0.0659-second baseline). The allocation workload took 0.048144 seconds
+and reached 4,148 KiB maximum RSS; the benchmark fixture generated 33,948 bytes
+and built in 3.152 seconds. Deterministic self-generation produced 3,899,051
+bytes of C++ and headers.
 
 Package 4 additionally gates cycle reclamation for self-referential tables,
 recursive closures, metatable cycles, userdata cycles, and suspended coroutine
 frames. The base `LuaObject` is 104 bytes on the supported 64-bit Linux target,
 and an empty table does not allocate a metamethod-cache sidecar.
 
-The final Package 5 Linux x86-64 live gate reported a 0.97457
-non-coroutine geometric-mean ratio against a clean Package 4 executable (2.54%
+The final Package 5 Linux x86-64 shim-isolated audit reported a 0.98453
+non-coroutine geometric-mean ratio against a clean Package 4 executable (1.55%
 faster, within the 5% limit). Its 10,000-yield median was 0.003047 seconds
-(21.6x faster than the original baseline). The allocation workload reached
-4,632 KiB maximum RSS; the benchmark fixture generated 34,196 bytes and built
-in 3.222 seconds. Deterministic self-generation produced 3,911,850 bytes of C++
-and headers.
+(21.6x faster than the original baseline). The allocation workload took
+0.058370 seconds and reached 4,608 KiB maximum RSS; the benchmark fixture
+generated 33,948 bytes and built in 3.272 seconds. Deterministic self-generation
+produced 3,911,850 bytes of C++ and headers.
+
+The final Package 6 Linux x86-64 shim-isolated gate reported a 1.00229
+non-coroutine geometric-mean ratio against a clean Package 5 executable (0.23%
+regression, below the 5% limit). Its 10,000-yield median was 0.003515 seconds
+(18.7x faster than the original baseline), and 500 suspended coroutine
+creations took 0.000361 seconds. The allocation workload took 0.053262 seconds
+and reached 4,800 KiB maximum RSS. Required-header generation reduced the
+benchmark fixtures to 22,336 and 33,948 bytes; their cached-runtime builds took
+2.117 and 2.309 seconds respectively. Deterministic self-generation produced
+3,937,086 bytes of C++ and headers.
+
+Package 6 uses 64 KiB page-backed slabs with the telemetry-derived
+32/64/96/128/192/256/512/1024-byte classes. Each class retains at most two empty
+pages, excess empty pages are unmapped, and foreign-thread, oversized,
+over-aligned, and shutdown-time work uses the global fallback. The allocator
+manager is implemented once in `libluax_runtime`, so generated code and the
+Lua 5.4 shim cannot diverge into separate page owners.
+
+`tooling/check_runtime_cache.py` verifies that a second translated program does
+not rebuild the runtime archive, that both shared and static artifacts exist,
+that shared and `--static-runtime` executables run, and that generated CMake no
+longer lists runtime sources. `tooling/check_slab_allocator.sh` covers
+alignment, size-class reuse, page reclamation, bounded retention, every
+fallback, remote frees, and shutdown under normal and ASan/UBSan builds.
 
 Run `tooling/check_capi_compat.sh` for the Package 5 ABI gate. It builds a C
 fixture once against the host system `liblua5.4.so.0` and once against LuaX,
@@ -83,6 +107,8 @@ python3 tooling/check_lua54_differential.py --luax ./build/luax
 python3 tooling/check_lua54_differential.py --luax ./build/luax --sanitize
 python3 tooling/check_lua54_differential.py --luax ./build/luax --alloc-stats
 ./tooling/check_capi_compat.sh
+./tooling/check_runtime_cache.py
+./tooling/check_slab_allocator.sh
 ```
 
 The suite gate compiles every `tests/test_*.lua` program in isolation. It

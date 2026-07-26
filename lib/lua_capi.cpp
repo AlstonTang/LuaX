@@ -16,6 +16,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -60,14 +61,15 @@ void* default_alloc(void*, void* pointer, std::size_t, std::size_t size) {
 struct lua_State final : LuaRefCounted {
 	static void* operator new(std::size_t size) {
 		auto* allocation = static_cast<unsigned char*>(
-			::operator new(size + sizeof(void*)));
-		std::memset(allocation, 0, sizeof(void*));
-		return allocation + sizeof(void*);
+			LuaObjectPool::allocate(size + LuaObjectPool::ALIGNMENT));
+		auto* state = allocation + LuaObjectPool::ALIGNMENT;
+		std::memset(state - sizeof(void*), 0, sizeof(void*));
+		return state;
 	}
 	static void operator delete(void* pointer) noexcept {
 		if (!pointer) return;
-		::operator delete(
-			static_cast<unsigned char*>(pointer) - sizeof(void*));
+		LuaObjectPool::deallocate(
+			static_cast<unsigned char*>(pointer) - LuaObjectPool::ALIGNMENT);
 	}
 	explicit lua_State(lua_Alloc allocator = nullptr, void* allocator_data = nullptr)
 		: globals(LuaObject::create()), registry(LuaObject::create()),
@@ -118,9 +120,16 @@ struct lua_State final : LuaRefCounted {
 	int status{LUA_OK};
 	bool yieldable{false};
 	bool closed{false};
+	std::thread::id owner_thread{std::this_thread::get_id()};
 };
 
 namespace {
+
+void check_state_owner(lua_State* state) {
+	if (state && state->owner_thread != std::this_thread::get_id())
+		throw LuaCAPIError(LuaValue(
+			"lua_State is already owned by another thread"));
+}
 
 struct LuaCClosure final : LuaCallable {
 	LuaCClosure(lua_State* owner, lua_CFunction value, std::vector<LuaValue> captures);
@@ -174,6 +183,7 @@ lua_State* lua_newstate(lua_Alloc allocator, void* data) {
 
 void lua_close(lua_State* state) {
 	if (!state || state->closed) return;
+	check_state_owner(state);
 	state->closed = true;
 	finalize_userdata(state);
 	for (void* handle : state->module_handles) {
@@ -186,6 +196,7 @@ void lua_close(lua_State* state) {
 
 lua_State* lua_newthread(lua_State* state) {
 	if (!state) return nullptr;
+	check_state_owner(state);
 	auto child = std::make_unique<lua_State>(*state);
 	auto* result = child.get();
 	state->child_states.push_back(std::move(child));
@@ -219,11 +230,13 @@ int lua_absindex(lua_State* state, int index) {
 }
 
 int lua_gettop(lua_State* state) {
+	check_state_owner(state);
 	return state ? static_cast<int>(state->stack.size()) : 0;
 }
 
 void lua_settop(lua_State* state, int index) {
 	if (!state) return;
+	check_state_owner(state);
 	int target = index >= 0 ? index :
 		static_cast<int>(state->stack.size()) + index + 1;
 	if (target < 0) throw LuaCAPIError(LuaValue("invalid stack index"));
@@ -256,9 +269,14 @@ void lua_copy(lua_State* state, int from, int to) {
 	*destination = *source;
 }
 
-int lua_checkstack(lua_State*, int) { return 1; }
+int lua_checkstack(lua_State* state, int) {
+	check_state_owner(state);
+	return 1;
+}
 
 void lua_xmove(lua_State* from, lua_State* to, int count) {
+	check_state_owner(from);
+	check_state_owner(to);
 	if (!from || !to || count < 0 ||
 		static_cast<std::size_t>(count) > from->stack.size())
 		return;
@@ -420,15 +438,21 @@ const void* lua_topointer(lua_State* state, int index) {
 	}
 }
 
-void lua_pushnil(lua_State* state) { state->stack.emplace_back(); }
+void lua_pushnil(lua_State* state) {
+	check_state_owner(state);
+	state->stack.emplace_back();
+}
 void lua_pushnumber(lua_State* state, lua_Number value) {
+	check_state_owner(state);
 	state->stack.emplace_back(static_cast<double>(value));
 }
 void lua_pushinteger(lua_State* state, lua_Integer value) {
+	check_state_owner(state);
 	state->stack.emplace_back(static_cast<long long>(value));
 }
 
 const char* lua_pushlstring(lua_State* state, const char* string, size_t length) {
+	check_state_owner(state);
 	if (!string) {
 		state->stack.emplace_back();
 		return nullptr;
@@ -456,6 +480,7 @@ const char* lua_pushfstring(lua_State* state, const char* format, ...) {
 }
 
 void lua_pushcclosure(lua_State* state, lua_CFunction function, int count) {
+	check_state_owner(state);
 	if (!state || count < 0 || static_cast<std::size_t>(count) > state->stack.size())
 		throw LuaCAPIError(LuaValue("invalid upvalue count"));
 	std::vector<LuaValue> upvalues;
@@ -470,14 +495,17 @@ void lua_pushcclosure(lua_State* state, lua_CFunction function, int count) {
 }
 
 void lua_pushboolean(lua_State* state, int value) {
+	check_state_owner(state);
 	state->stack.emplace_back(value != 0);
 }
 
 void lua_pushlightuserdata(lua_State* state, void* pointer) {
+	check_state_owner(state);
 	state->stack.push_back(pointer_value(state, pointer, LuaUserdata::Kind::Light));
 }
 
 int lua_pushthread(lua_State* state) {
+	check_state_owner(state);
 	state->stack.push_back(pointer_value(state, state, LuaUserdata::Kind::Thread));
 	return state == main_state_storage();
 }
@@ -582,6 +610,7 @@ int lua_rawgetp(lua_State* state, int index, const void* key) {
 }
 
 void lua_createtable(lua_State* state, int array_count, int property_count) {
+	check_state_owner(state);
 	auto* table = LuaObject::create();
 	if (array_count > 0) table->array_part.reserve(static_cast<std::size_t>(array_count));
 	if (property_count > static_cast<int>(LuaObject::SMALL_TABLE_THRESHOLD))
@@ -590,6 +619,7 @@ void lua_createtable(lua_State* state, int array_count, int property_count) {
 }
 
 void* lua_newuserdatauv(lua_State* state, size_t size, int user_values) {
+	check_state_owner(state);
 	if (!state || user_values < 0)
 		throw LuaCAPIError(LuaValue("invalid user value count"));
 	auto* userdata = new LuaUserdata(size, static_cast<std::size_t>(user_values));
@@ -712,6 +742,7 @@ int lua_setiuservalue(lua_State* state, int index, int slot) {
 void lua_callk(
 	lua_State* state, int arguments, int results,
 	lua_KContext, lua_KFunction) {
+	check_state_owner(state);
 	auto returned = invoke_stack_call(state, arguments);
 	adjust_results(state, std::move(returned), results);
 }
@@ -719,6 +750,7 @@ void lua_callk(
 int lua_pcallk(
 	lua_State* state, int arguments, int results, int error_function,
 	lua_KContext, lua_KFunction) {
+	check_state_owner(state);
 	const int absolute_error = error_function == 0
 		? 0 : lua_absindex(state, error_function);
 	try {
@@ -810,11 +842,9 @@ int lua_gc(lua_State*, int operation, ...) {
 		case LUA_GCRESTART: luax_gc_set_running(true); return 0;
 		case LUA_GCCOLLECT: return static_cast<int>(luax_gc_collect());
 		case LUA_GCCOUNT:
-			return static_cast<int>(
-				luax_gc_live_count() * sizeof(LuaObject) / 1024);
+			return static_cast<int>(LuaObjectPool::reserved_bytes() / 1024);
 		case LUA_GCCOUNTB:
-			return static_cast<int>(
-				luax_gc_live_count() * sizeof(LuaObject) % 1024);
+			return static_cast<int>(LuaObjectPool::reserved_bytes() % 1024);
 		case LUA_GCSTEP: return static_cast<int>(luax_gc_step());
 		case LUA_GCISRUNNING: return luax_gc_is_running();
 		case LUA_GCGEN:
@@ -1360,6 +1390,7 @@ void luaL_openlibs(lua_State* state) {
 lua_State* luax_capi_main_state() {
 	auto*& state = main_state_storage();
 	if (state) return state;
+	ensure_package_tables();
 	state = luaL_newstate();
 	if (!state) throw std::bad_alloc();
 	state->globals = LuaValue(_G);
@@ -1404,6 +1435,7 @@ LuaValue luax_capi_loadlib(
 }
 
 LuaSmallResults luax_capi_require(const std::string& module_name) {
+	ensure_package_tables();
 	LuaValue loaded = package_loaded_table->get_item(module_name);
 	if (!loaded.is_nil()) return LuaSmallResults{loaded};
 

@@ -108,6 +108,13 @@ private:
 };
 
 struct LuaTask::promise_type {
+	static void* operator new(std::size_t size) {
+		luax_gc_allocation_checkpoint(size);
+		return LuaObjectPool::allocate(size);
+	}
+	static void operator delete(void* pointer, std::size_t size) noexcept {
+		LuaObjectPool::deallocate(pointer, size);
+	}
 	LuaSmallResults results;
 	LuaSmallResults yielded_values;
 	LuaSmallResults resume_values;
@@ -245,10 +252,10 @@ public:
 	LuaClosureEnvironment() { luax_gc_register(this); }
 	void* operator new(std::size_t size) {
 		luax_gc_allocation_checkpoint(size);
-		return ::operator new(size);
+		return LuaObjectPool::allocate(size);
 	}
 	void operator delete(void* ptr, std::size_t size) noexcept {
-		::operator delete(ptr, size);
+		LuaObjectPool::deallocate(ptr, size);
 	}
 	virtual void trace(TraceVisitor, void*) const {}
 	bool gc_is_container() const noexcept override { return true; }
@@ -343,18 +350,13 @@ struct LuaCallable : public LuaRefCounted {
 	bool gc_is_container() const noexcept override { return true; }
 	void* operator new(std::size_t size) {
 		luax_gc_allocation_checkpoint(size);
-		// Generated callable types have compiler-dependent closure layouts. Keep
-		// them on the global fallback until Package 6 supplies allocation headers
-		// that make cross-size-class reclamation unambiguous.
-		void* result = ::operator new(size);
-		luax_alloc_stats::record_size_allocate(LuaObjectPool::BUCKET_COUNT, size);
+		void* result = LuaObjectPool::allocate(size);
 		luax_alloc_stats::record_object_allocate(LuaAllocObjectType::Callable, size);
 		return result;
 	}
 	void operator delete(void* ptr, std::size_t size) noexcept {
 		luax_alloc_stats::record_object_deallocate(LuaAllocObjectType::Callable);
-		luax_alloc_stats::record_size_deallocate(LuaObjectPool::BUCKET_COUNT);
-		::operator delete(ptr);
+		LuaObjectPool::deallocate(ptr, size);
 	}
 	
 	// Core signature for variadic/multi-return calls

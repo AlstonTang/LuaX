@@ -3,8 +3,10 @@
 #include <lualib.h>
 
 #include <cassert>
+#include <atomic>
 #include <cstring>
 #include <dlfcn.h>
+#include <thread>
 
 namespace {
 
@@ -86,6 +88,17 @@ int main(int argc, char** argv) {
 	lua_call(state, 1, 1);
 	assert(lua_tointeger(state, -1) == 42);
 	lua_pop(state, 1);
+
+	std::atomic<bool> foreign_thread_rejected{false};
+	std::thread foreign_thread([&] {
+		try {
+			(void)lua_gettop(state);
+		} catch (...) {
+			foreign_thread_rejected.store(true, std::memory_order_relaxed);
+		}
+	});
+	foreign_thread.join();
+	assert(foreign_thread_rejected.load(std::memory_order_relaxed));
 
 	lua_close(state);
 	assert(finalized() == 1);

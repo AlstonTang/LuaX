@@ -10,5 +10,6 @@ LuaSmallResults lua_require_module_value(std::string_view module_name);
 extern LuaObject* package_loaded_table;
 extern LuaObject* package_preload_table;
 extern LuaObject* package_searchers_table;
+void ensure_package_tables();
 
 #endif // PACKAGE_HPP

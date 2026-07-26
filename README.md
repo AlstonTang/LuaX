@@ -31,7 +31,11 @@ LuaX is a transpiler that converts Lua 5.4 source code into C++20, allowing you 
 	*   As in Lua 5.4, a legacy synchronous callback cannot yield across its C++
 	    boundary. Resumable callbacks must use the continuation-aware
 	    `LuaCallable::start(...)` interface.
-*   **Standalone Executables**: Compiles your Lua scripts directly into native binaries.
+*   **Standalone Executables**: Compiles your Lua scripts directly into native
+    binaries. Generated projects reuse a configuration-keyed
+    `.luax-cache/libluax_runtime` build instead of recompiling the runtime for
+    every program. `--static-runtime` links that runtime into the executable
+    while retaining the adjacent Lua 5.4 module shim.
 *   **Lua 5.4 C Modules (Linux)**: Generated executables ship a versioned
     `liblua5.4.so.0` beside the executable and use an `$ORIGIN` runtime path.
     Existing modules linked against the system Lua 5.4 ABI can load unchanged;
@@ -41,7 +45,11 @@ LuaX is a transpiler that converts Lua 5.4 source code into C++20, allowing you 
     acyclic objects, while deferred trial deletion collects unreachable cycles
     involving tables, metatables, closures, userdata, and suspended coroutine
     frames. Table properties use compact open-addressed storage, and metamethod
-    cache storage is allocated only when a table has a metatable.
+    cache storage is allocated only when a table has a metatable. A single-owner
+    64 KiB page-backed slab allocator serves tables, strings, callables, closure
+    environments, userdata, result spills, coroutine objects and frames, and C
+    API states. Oversized, over-aligned, shutdown-time, and foreign-thread
+    allocations use a self-describing global fallback.
 
 ## Prerequisites
 
@@ -74,6 +82,12 @@ This command will:
 *   `-O, --opt-level <0|2|3>`: Select the generated C++ optimization level (default is `3`).
 *   `--lto`: Enable link-time optimization for the generated target.
 *   `--native`: Enable architecture-specific tuning with `-march=native`.
+*   `--alloc-stats`: Emit opt-in object, size-class, and slab-page allocation
+    counters at process exit.
+*   `--sanitize`: Build the generated program and cached runtime with
+    AddressSanitizer and UndefinedBehaviorSanitizer.
+*   `--static-runtime`: Link the cached `libluax_runtime.a` into the executable
+    while keeping `liblua5.4.so.0` beside it for binary C modules.
 
 Then, simply run the executable:
 
@@ -109,6 +123,8 @@ LuaX works by traversing the Lua AST (Abstract Syntax Tree) and generating equiv
     debug-hook fidelity and resuming threads created directly with
     `lua_newthread` are outside the first compatibility release and return
     neutral values or explicit errors.
+*   **Thread Ownership**: A `lua_State` is owned by the thread that creates it
+    for its lifetime. Concurrent or foreign-thread C API use is rejected.
 *   **Garbage Collection**: Cycle collection is incremental and
     allocation-threshold driven, with `collectgarbage("collect")` available for
     a full pass. It is deliberately a hybrid collector rather than a complete
@@ -119,12 +135,16 @@ LuaX works by traversing the Lua AST (Abstract Syntax Tree) and generating equiv
 
 LuaX uses two complementary build approaches:
 
-1. **For Development** (CMake): The root `CMakeLists.txt` builds the versioned
-   Lua 5.4 compatibility runtime and generates installable pkg-config metadata.
+1. **For Development** (CMake): The root `CMakeLists.txt` builds
+   `libluax_runtime.a`, the versioned Lua 5.4 compatibility shim, and
+   installable pkg-config metadata. Allocation telemetry, sanitizers, native
+   tuning, and LTO are configuration options.
 
 2. **For User Programs** (Generated CMake): The transpiler (`src/luax.lua`)
-   generates a CMake project containing translated sources and the compatible
-   runtime library.
+   generates a CMake project containing only translated sources. It builds the
+   matching runtime configuration once under `.luax-cache/`, reuses it for
+   later programs, includes only standard-library headers actually referenced
+   by the translation, and installs an `$ORIGIN` Lua 5.4 shim beside the result.
 
 This separation ensures that:
 - Users can transpile Lua programs from anywhere without setup

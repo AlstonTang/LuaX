@@ -22,6 +22,7 @@ local enable_lto = false
 local native_arch = false
 local enable_alloc_stats = false
 local enable_sanitizers = false
+local use_static_runtime = false
 
 -- Argument Parsing
 local function print_usage()
@@ -40,6 +41,8 @@ Options:
       --native           Enable architecture-specific tuning (-march=native).
       --alloc-stats      Compile opt-in LUAX_ALLOC_STATS allocation telemetry.
       --sanitize         Compile and link with AddressSanitizer and UBSan.
+      --static-runtime   Link the cached runtime statically while retaining
+                         the Lua 5.4 module shim beside the executable.
   -h, --help             Show this help message.
 ]], cmd))
 	os.exit(0)
@@ -75,6 +78,8 @@ while i <= #arg do
 		enable_alloc_stats = true
 	elseif a == "--sanitize" then
 		enable_sanitizers = true
+	elseif a == "--static-runtime" then
+		use_static_runtime = true
 	elseif a == "-h" or a == "--help" then
 		print_usage()
 	elseif not input_lua_file then
@@ -109,10 +114,18 @@ end
 
 local function run_command(command_str, error_message)
 	print("Executing: " .. command_str)
-	local success = os.execute(command_str)
-	if not success and error_message then
-		error(error_message)
+	local result, _, exit_code = os.execute(command_str)
+	local success
+	if type(result) == "number" then
+		success = (result == 0)
+	else
+		success = (result == true) and
+			(exit_code == nil or exit_code == 0)
 	end
+	if not success then
+		error(error_message or ("Command failed: " .. command_str))
+	end
+	return success
 end
 
 local function is_uptodate(src, dst)
@@ -213,15 +226,15 @@ local function generate_cmake(output_path, generated_basenames)
 	local abs_target = get_abs_path(output_path)
 	local target_dir = abs_target:match("(.*/)") or "./"
 	local target_name = abs_target:match(".*/(.*)") or abs_target
-
-	local lib_cpp_files = {
-		"lib/lua_object.cpp", "lib/math.cpp", "lib/string.cpp", "lib/table.cpp",
-		"lib/os.cpp", "lib/io.cpp", "lib/package.cpp", "lib/utf8.cpp",
-		"lib/init.cpp", "lib/debug.cpp", "lib/coroutine.cpp", "lib/lua_capi.cpp"
-	}
-
-	local lib_srcs = {}
-	for _, f in ipairs(lib_cpp_files) do table.insert(lib_srcs, '"' .. luax_root .. f .. '"') end
+	local function on_off(value) return value and "ON" or "OFF" end
+	local cache_key = "o" .. optimization_level ..
+		"-stats" .. (enable_alloc_stats and "1" or "0") ..
+		"-san" .. (enable_sanitizers and "1" or "0") ..
+		"-native" .. (native_arch and "1" or "0") ..
+		"-lto" .. (enable_lto and "1" or "0")
+	local runtime_cache = luax_root .. ".luax-cache/runtime-" .. cache_key
+	local runtime_static = runtime_cache .. "/libluax_runtime.a"
+	local runtime_shared = runtime_cache .. "/liblua5.4.so.0.0.0"
 
 	local gen_srcs = {}
 	for _, basename in ipairs(generated_basenames) do table.insert(gen_srcs, '"' .. basename .. ".cpp" .. '"') end
@@ -240,17 +253,20 @@ local function generate_cmake(output_path, generated_basenames)
 		"add_compile_options(" .. compile_opts .. ")",
 		enable_alloc_stats and "add_compile_definitions(LUAX_ALLOC_STATS=1)" or "",
 		"include_directories(\"" .. luax_root .. "include\")",
-		"set(LIB_SOURCES " .. table.concat(lib_srcs, "\n    ") .. ")",
+		"execute_process(COMMAND \"${CMAKE_COMMAND}\" -S \"" .. luax_root .. "\" -B \"" .. runtime_cache .. "\" \"-DLUAX_OPT_LEVEL=" .. optimization_level .. "\" \"-DLUAX_ALLOC_STATS=" .. on_off(enable_alloc_stats) .. "\" \"-DLUAX_SANITIZE=" .. on_off(enable_sanitizers) .. "\" \"-DLUAX_NATIVE=" .. on_off(native_arch) .. "\" \"-DLUAX_LTO=" .. on_off(enable_lto) .. "\" RESULT_VARIABLE LUAX_CACHE_CONFIGURE)",
+		"if(NOT LUAX_CACHE_CONFIGURE EQUAL 0)\n  message(FATAL_ERROR \"LuaX runtime cache configuration failed\")\nendif()",
+		"execute_process(COMMAND \"${CMAKE_COMMAND}\" --build \"" .. runtime_cache .. "\" --target luax_runtime luax_lua54 -j RESULT_VARIABLE LUAX_CACHE_BUILD)",
+		"if(NOT LUAX_CACHE_BUILD EQUAL 0)\n  message(FATAL_ERROR \"LuaX runtime cache build failed\")\nendif()",
 		"set(GEN_SOURCES " .. table.concat(gen_srcs, "\n    ") .. ")",
-		"add_library(luax_lua54 SHARED ${LIB_SOURCES})",
-		"target_compile_options(luax_lua54 PRIVATE -fno-semantic-interposition)",
-		"target_link_libraries(luax_lua54 PRIVATE dl pthread)",
-		"target_link_options(luax_lua54 PRIVATE \"-Wl,-Bsymbolic-functions\" \"-Wl,--version-script=" .. luax_root .. "tooling/lua54.map\")",
-		"set_target_properties(luax_lua54 PROPERTIES OUTPUT_NAME \"lua5.4\" VERSION \"0.0.0\" SOVERSION \"0\" LIBRARY_OUTPUT_DIRECTORY \"" .. target_dir .. "\")",
 		"add_executable(" .. target_name .. " ${GEN_SOURCES})",
+		"if(CMAKE_CXX_COMPILER_ID STREQUAL \"GNU\")\n  target_compile_options(" .. target_name .. " PRIVATE \"--param=max-inline-insns-auto=80\" \"--param=inline-unit-growth=60\")\nendif()",
 		enable_lto and ("set_property(TARGET " .. target_name .. " PROPERTY INTERPROCEDURAL_OPTIMIZATION TRUE)") or "",
 		enable_sanitizers and ("target_link_options(" .. target_name .. " PRIVATE -fsanitize=address,undefined)") or "",
-		"target_link_libraries(" .. target_name .. " luax_lua54 stdc++fs dl pthread)",
+		use_static_runtime and ("target_link_options(" .. target_name .. " PRIVATE \"-Wl,--export-dynamic\" \"-Wl,--version-script=" .. luax_root .. "tooling/lua54.map\")") or "",
+		use_static_runtime and
+			("target_link_libraries(" .. target_name .. " PRIVATE \"-Wl,--whole-archive\" \"" .. runtime_static .. "\" \"-Wl,--no-whole-archive\" \"-Wl,--no-as-needed\" \"" .. runtime_shared .. "\" \"-Wl,--as-needed\" stdc++fs dl pthread)") or
+			("target_link_libraries(" .. target_name .. " PRIVATE \"" .. runtime_shared .. "\" stdc++fs dl pthread)"),
+		"add_custom_command(TARGET " .. target_name .. " POST_BUILD COMMAND \"${CMAKE_COMMAND}\" -E copy_if_different \"" .. runtime_shared .. "\" \"" .. target_dir .. "liblua5.4.so.0\")",
 		"set_target_properties(" .. target_name .. " PROPERTIES RUNTIME_OUTPUT_DIRECTORY \"" .. target_dir .. "\" BUILD_RPATH \"\\$ORIGIN\" INSTALL_RPATH \"\\$ORIGIN\")"
 	}
 

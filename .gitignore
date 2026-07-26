@@ -32,6 +32,7 @@ test*
 !pkgconfig/
 !pkgconfig/**
 !include/luax_capi.hpp
+!tests/test_slab_allocator.cpp
 !benchmarks/
 !benchmarks/**
 
@@ -44,3 +45,4 @@ compile_commands.json
 
 # clangd cache
 .cache/
+.luax-cache/
