@@ -29,6 +29,21 @@ int main() {
 
 	(void)luax_gc_collect();
 	const auto baseline = luax_gc_live_count();
+	assert(lua_equals(LuaValue(false), false));
+	assert(!lua_equals(LuaValue(false), 0LL));
+
+	// Cache layout identities must not collide when a mutated table is followed
+	// by a new allocation. Access caches retain raw slot addresses and rely on
+	// this identity to reject a recycled object address.
+	{
+		LuaValue first = LuaObject::create();
+		auto* first_object = first.get<LuaObject*>();
+		first_object->set("structural-change", LuaValue(true));
+		const auto mutated_version = first_object->layout_version;
+		LuaValue second = LuaObject::create();
+		assert(mutated_version != second.get<LuaObject*>()->layout_version);
+	}
+	assert_full_collection(baseline);
 
 	{
 		LuaValue table = LuaObject::create();
@@ -130,7 +145,7 @@ int main() {
 		LuaValue table = LuaObject::create();
 		table.get<LuaObject*>()->set("self", table);
 		table = LuaValue();
-		for (int index = 0; index < 800; ++index) {
+		for (int index = 0; index < 12000; ++index) {
 			LuaValue temporary = LuaObject::create();
 		}
 	}

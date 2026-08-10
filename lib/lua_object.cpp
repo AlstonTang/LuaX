@@ -15,7 +15,18 @@
 
 void luax_capi_shutdown() noexcept;
 
-static std::atomic<uint64_t> next_layout_version{1};
+static std::atomic<uint64_t> next_layout_version_block{1};
+
+static uint64_t next_layout_version() noexcept {
+	constexpr uint64_t BLOCK_SIZE = 4096;
+	thread_local uint64_t next = 0;
+	thread_local uint64_t end = 0;
+	if (next == end) {
+		next = next_layout_version_block.fetch_add(BLOCK_SIZE, std::memory_order_relaxed);
+		end = next + BLOCK_SIZE;
+	}
+	return next++;
+}
 
 void LuaRefCounted::release_slow(std::uint32_t remaining) const {
 	if ((remaining & REF_COUNT_MASK) == 0) {
@@ -146,7 +157,7 @@ void luax_gc_buffer(LuaRefCounted* object) noexcept {
 }
 
 void luax_gc_allocation_checkpoint(std::size_t bytes) {
-	constexpr std::size_t ALLOCATION_THRESHOLD = 64 * 1024;
+	constexpr std::size_t ALLOCATION_THRESHOLD = 1024 * 1024;
 	bool run_step = false;
 	{
 		auto& state = gc_state();
@@ -192,16 +203,14 @@ std::size_t luax_gc_step(std::size_t budget) {
 	if (budget == 0) return 0;
 	auto& state = gc_state();
 	std::vector<LuaRefCounted*> seeds;
-	std::unordered_set<LuaRefCounted*> registered;
 	{
 		std::lock_guard<std::mutex> lock(state.mutex);
 		if (!state.running || state.collecting || state.candidates.empty()) return 0;
 		state.collecting = true;
-		registered = state.objects;
 		for (auto iterator = state.candidates.begin();
 			iterator != state.candidates.end() && seeds.size() < budget;) {
 			(*iterator)->gc_set_buffered(false);
-			if (registered.contains(*iterator)) seeds.push_back(*iterator);
+			if (state.objects.contains(*iterator)) seeds.push_back(*iterator);
 			iterator = state.candidates.erase(iterator);
 		}
 	}
@@ -214,15 +223,14 @@ std::size_t luax_gc_step(std::size_t budget) {
 	}
 	for (std::size_t cursor = 0; cursor < nodes.size() && nodes.size() < budget; ++cursor) {
 		struct StepContext {
-			const std::unordered_set<LuaRefCounted*>* registered;
 			std::unordered_set<LuaRefCounted*>* seen;
 			std::vector<LuaRefCounted*>* nodes;
 			std::size_t budget;
-		} context{&registered, &seen, &nodes, budget};
+		} context{&seen, &nodes, budget};
 		nodes[cursor]->gc_trace([](LuaRefCounted* target, void* opaque) {
 			auto& context = *static_cast<StepContext*>(opaque);
 			if (!target || context.nodes->size() >= context.budget ||
-				!context.registered->contains(target)) return;
+				!target->gc_is_registered()) return;
 			if (context.seen->insert(target).second) context.nodes->push_back(target);
 		}, &context);
 	}
@@ -290,8 +298,13 @@ void luax_gc_visit_value(
 }
 
 LuaObject::LuaObject()
-	: layout_version(next_layout_version.fetch_add(1, std::memory_order_relaxed)), semantic_version(1) {
+	: layout_version(next_layout_version()), semantic_version(1) {
 	luax_gc_register(this);
+}
+
+void LuaObject::note_structural_mutation() {
+	layout_version = next_layout_version();
+	++semantic_version;
 }
 
 LuaObject::~LuaObject() {

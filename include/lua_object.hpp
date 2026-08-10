@@ -246,6 +246,17 @@ LuaIntrusivePtr<T> make_lua_intrusive(Args&&... args) {
 	return LuaIntrusivePtr<T>(new T(std::forward<Args>(args)...));
 }
 
+template <typename T>
+struct LuaIntrusivePtrTraits {
+	static constexpr bool is_intrusive = false;
+};
+
+template <typename T>
+struct LuaIntrusivePtrTraits<LuaIntrusivePtr<T>> {
+	static constexpr bool is_intrusive = true;
+	using element_type = T;
+};
+
 class LuaClosureEnvironment : public LuaRefCounted {
 public:
 	using TraceVisitor = void (*)(const LuaValue&, void*);
@@ -296,8 +307,13 @@ private:
 		using Value = std::remove_cvref_t<T>;
 		if constexpr (std::is_same_v<Value, LuaValue>) {
 			visitor(value, context);
-		} else if constexpr (std::is_same_v<Value, LuaIntrusivePtr<LuaRecursiveCallCell>>) {
-			if (value) visitor(value->callable, context);
+		} else if constexpr (LuaIntrusivePtrTraits<Value>::is_intrusive) {
+			using Element = typename LuaIntrusivePtrTraits<Value>::element_type;
+			if constexpr (std::is_same_v<Element, LuaRecursiveCallCell>) {
+				if (value) visitor(value->callable, context);
+			} else if constexpr (std::is_base_of_v<LuaClosureEnvironment, Element>) {
+				if (value) value->trace(visitor, context);
+			}
 		}
 	}
 	template <typename T>
@@ -305,7 +321,7 @@ private:
 		using Value = std::remove_cvref_t<T>;
 		if constexpr (std::is_same_v<Value, LuaValue>) {
 			luax_gc_visit_value(value, visitor, context);
-		} else if constexpr (std::is_same_v<Value, LuaIntrusivePtr<LuaRecursiveCallCell>>) {
+		} else if constexpr (LuaIntrusivePtrTraits<Value>::is_intrusive) {
 			if (value) visitor(value.get(), context);
 		}
 	}
@@ -314,7 +330,7 @@ private:
 		using Value = std::remove_cvref_t<T>;
 		if constexpr (std::is_same_v<Value, LuaValue>) {
 			value = LuaValue();
-		} else if constexpr (std::is_same_v<Value, LuaIntrusivePtr<LuaRecursiveCallCell>>) {
+		} else if constexpr (LuaIntrusivePtrTraits<Value>::is_intrusive) {
 			value.reset();
 		}
 	}
@@ -796,7 +812,7 @@ public:
 		return static_cast<bool>(metamethod_cache);
 	}
 	void note_value_mutation() { ++semantic_version; }
-	void note_structural_mutation() { ++layout_version; ++semantic_version; }
+	void note_structural_mutation();
 
 	// Internal property accessors
 	LuaValue* find_prop(const LuaValue& key);
@@ -1518,6 +1534,14 @@ inline bool lua_equals(const LuaValue& a, const std::string& b) { return lua_equ
 inline bool lua_equals(const std::string& a, const LuaValue& b) { return lua_equals(b, std::string_view(a)); }
 inline bool lua_equals(const LuaValue& a, const char* b) { return b ? lua_equals(a, std::string_view(b)) : a.is_nil(); }
 inline bool lua_equals(const char* a, const LuaValue& b) { return a ? lua_equals(b, std::string_view(a)) : b.is_nil(); }
+template <typename Boolean,
+	std::enable_if_t<std::is_same_v<std::remove_cvref_t<Boolean>, bool>, int> = 0>
+inline bool lua_equals(const LuaValue& a, Boolean b) {
+	return a.index() == INDEX_BOOLEAN && a.get<bool>() == b;
+}
+template <typename Boolean,
+	std::enable_if_t<std::is_same_v<std::remove_cvref_t<Boolean>, bool>, int> = 0>
+inline bool lua_equals(Boolean a, const LuaValue& b) { return lua_equals(b, a); }
 
 // Numeric Overloads to avoid ambiguity with literal 0 and improve performance
 inline bool lua_equals(const LuaValue& a, double b) {
@@ -1547,6 +1571,12 @@ inline bool lua_not_equals(const LuaValue& a, const std::string& b) { return !lu
 inline bool lua_not_equals(const std::string& a, const LuaValue& b) { return !lua_equals(b, std::string_view(a)); }
 inline bool lua_not_equals(const LuaValue& a, const char* b) { return !lua_equals(a, b); }
 inline bool lua_not_equals(const char* a, const LuaValue& b) { return !lua_equals(b, a); }
+template <typename Boolean,
+	std::enable_if_t<std::is_same_v<std::remove_cvref_t<Boolean>, bool>, int> = 0>
+inline bool lua_not_equals(const LuaValue& a, Boolean b) { return !lua_equals(a, b); }
+template <typename Boolean,
+	std::enable_if_t<std::is_same_v<std::remove_cvref_t<Boolean>, bool>, int> = 0>
+inline bool lua_not_equals(Boolean a, const LuaValue& b) { return !lua_equals(b, a); }
 inline bool lua_not_equals(const LuaValue& a, double b) { return !lua_equals(a, b); }
 inline bool lua_not_equals(double a, const LuaValue& b) { return !lua_equals(b, a); }
 inline bool lua_not_equals(const LuaValue& a, long long b) { return !lua_equals(a, b); }

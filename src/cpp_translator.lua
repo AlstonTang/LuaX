@@ -2018,6 +2018,12 @@ local function translate_function_body(ctx, node, depth, native_signature)
 				local mapped = copy_declaration_info(declaration)
 				mapped.has_specialized = false
 				mapped.specialized_name = nil
+				if declaration.environment_owner then
+					initializers[#initializers + 1] = declaration.environment_owner
+					mapped.environment_owner = "std::get<" .. environment_index .. ">(" ..
+						environment_name .. "->values)"
+					environment_index = environment_index + 1
+				end
 				closure_scope[name] = mapped
 			elseif declaration.is_ptr then
 				initial = declaration.ptr_name
@@ -2129,7 +2135,8 @@ local function translate_function_body(ctx, node, depth, native_signature)
 		buffer_decl = "    LuaSmallResults out_result; LuaSmallResults _func_ret_buf; LuaSmallResults _frame_snapshot;\n" ..
 			"    auto& _task_promise = co_await LuaTask::register_roots(_owned_args, out_result, _func_ret_buf, _frame_snapshot);\n"
 	else
-		buffer_decl = ctx.uses_ret_buf and ("    LuaRetBufGuard _ret_buf_guard; LuaValueVector& _func_ret_buf = _ret_buf_guard.buf;\n") or ""
+		buffer_decl = ctx.uses_ret_buf and
+			"    LuaRetBufGuard _ret_buf_guard; LuaValueVector& _func_ret_buf = _ret_buf_guard.buf;\n" or ""
 	end
 	
 	local combined_body = body_code .. body_stmts
@@ -2236,7 +2243,7 @@ local function translate_function_body(ctx, node, depth, native_signature)
 		
 		local spec_return_type = native_signature and native_signature.return_type or "LuaValue"
 		spec_lambda = capture_clause .. "(" .. spec_params_list .. ") mutable -> " .. spec_return_type .. " {\n" ..
-					spec_buffer_decl .. spec_params_extraction .. 
+					spec_buffer_decl .. spec_params_extraction ..
 					spec_combined .. 
 					terminal_return .. "}"
 	end
@@ -2297,7 +2304,14 @@ register_handler("function_declaration", function(ctx, node, depth)
 	if is_non_escaping then
 		local var_name = sanitize_cpp_identifier(func_name)
 		local spec_name = var_name .. "_spec_" .. ctx:get_unique_id()
-		local decl_info = { is_direct_callable = true, has_specialized = (spec_lambda ~= nil), specialized_name = spec_name, native_signature = native_signature, arity = arity }
+		local decl_info = {
+			is_direct_callable = true,
+			has_specialized = (spec_lambda ~= nil),
+			specialized_name = spec_name,
+			native_signature = native_signature,
+			arity = arity,
+			environment_owner = environment_name,
+		}
 		ctx:declare_variable(func_name, decl_info)
 		
 		local prev_stmts = ctx:flush_statements()
@@ -2767,7 +2781,45 @@ end
 function CppTranslator:new()
 	local instance = setmetatable({}, CppTranslator)
 	instance.unique_id_counter = 0
+	instance.resumability_enabled = true
 	return instance
+end
+
+function CppTranslator:set_resumability_enabled(enabled)
+	self.resumability_enabled = enabled ~= false
+end
+
+function CppTranslator.ast_requires_coroutines(ast)
+	local function scan(node, parent, child_index)
+		if type(node) ~= "table" then return false end
+
+		-- Named table fields are data, not reads of a Lua variable. This matters
+		-- for compiler tables such as `{ coroutine = true }`.
+		if node[1] == "identifier" and node[3] == "coroutine" then
+			if not (parent and parent[1] == "table_field" and child_index == 1) then
+				return true
+			end
+		end
+
+		-- A non-literal lookup through _G can recover the coroutine library even
+		-- when the source never spells its name. Known non-coroutine keys remain
+		-- eligible for synchronous generation.
+		if node[1] == "table_index_expression" then
+			local base = node[5] and node[5][1]
+			local key = node[5] and node[5][2]
+			if base and base[1] == "identifier" and base[3] == "_G" and
+				(not key or key[1] ~= "string" or key[2] == "coroutine") then
+				return true
+			end
+		end
+
+		for index, child in ipairs(node[5] or empty_table) do
+			if scan(child, node, index) then return true end
+		end
+		return false
+	end
+
+	return scan(ast, nil, nil)
 end
 
 function CppTranslator:get_unique_id()
@@ -3599,7 +3651,7 @@ function CppTranslator:translate_recursive(ast_root, file_name, for_header, curr
 	local ctx = TranslatorContext:new(self, for_header, current_module_object_name, is_main_script)
 	
 	if not for_header then
-		analyze_resumability(ast_root)
+		if self.resumability_enabled then analyze_resumability(ast_root) end
 		analyze_overrides(ast_root, ctx)
 	end
 

@@ -135,16 +135,20 @@ local function is_uptodate(src, dst)
 	return success == 0
 end
 
-local function translate_file(lua_file_path, output_file_name, is_main_entry, should_format)
-	local translate_object = cpp_translator:new()
-
+local function parse_file(lua_file_path)
 	print("Transpiling " .. lua_file_path .. " at " .. os.clock() .. "...")
 	local file = io.open(lua_file_path, "r")
 	if not file then error("Could not open " .. lua_file_path) end
 	local lua_code = file:read("*all")
 	file:close()
+	return translator.translate(lua_code, lua_file_path)
+end
 
-	local ast = translator.translate(lua_code, lua_file_path)
+local function translate_file(
+	lua_file_path, ast, output_file_name, is_main_entry, should_format,
+	resumability_enabled)
+	local translate_object = cpp_translator:new()
+	translate_object:set_resumability_enabled(resumability_enabled)
 
 	-- Single pass: generate cpp code and collect context for hpp
 	print("Generating C++ code for " .. lua_file_path .. " at " .. os.clock() .. "...")
@@ -288,6 +292,7 @@ run_command("mkdir -p " .. BUILD_DIR)
 
 local queue = {input_lua_file}
 local visited = {}
+local parsed_asts = {}
 visited[input_lua_file] = true
 local main_basename = path_to_out_file:match("([^/]+)$") or "main"
 local output_names = {}
@@ -297,6 +302,7 @@ local head = 1
 while head <= #queue do
 	local current_file = queue[head]
 	head = head + 1
+	parsed_asts[current_file] = parse_file(current_file)
 	local deps = find_dependencies(current_file)
 	for _, dep in ipairs(deps) do
 		if not visited[dep.path] then
@@ -307,6 +313,24 @@ while head <= #queue do
 	end
 end
 
+local resumability_enabled = false
+for _, file_path in ipairs(queue) do
+	if cpp_translator.ast_requires_coroutines(parsed_asts[file_path]) then
+		resumability_enabled = true
+		break
+	end
+end
+
+local mode_path = BUILD_DIR .. "/.luax-resumability"
+local previous_mode
+local mode_file = io.open(mode_path, "r")
+if mode_file then
+	previous_mode = mode_file:read("*l")
+	mode_file:close()
+end
+local current_mode = resumability_enabled and "enabled" or "disabled"
+local mode_changed = previous_mode ~= current_mode
+
 local generated_basenames = {}
 
 for _, file_path in ipairs(queue) do
@@ -314,13 +338,20 @@ for _, file_path in ipairs(queue) do
 	generated_basenames[#generated_basenames + 1] = output_name
 	local cpp_out = BUILD_DIR .. "/" .. output_name .. ".cpp"
 
-	if is_uptodate(file_path, cpp_out) then
+	if not mode_changed and is_uptodate(file_path, cpp_out) then
 		print("Up to date: " .. output_name)
 	else
 		local is_main_entry = (file_path == input_lua_file)
-		translate_file(file_path, output_name, is_main_entry, keep_files and (not no_format))
+		translate_file(
+			file_path, parsed_asts[file_path], output_name, is_main_entry,
+			keep_files and (not no_format), resumability_enabled)
 	end
 end
+
+mode_file = io.open(mode_path, "w")
+if not mode_file then error("Could not write " .. mode_path) end
+mode_file:write(current_mode, "\n")
+mode_file:close()
 
 generate_cmake(path_to_out_file, generated_basenames)
 
