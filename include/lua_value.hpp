@@ -84,12 +84,19 @@ enum LuaTag : uint64_t {
 class LuaRefCounted {
     static constexpr std::uint32_t GC_NO_BUFFER = 0x80000000U;
     static constexpr std::uint32_t REF_COUNT_MASK = 0x7FFFFFFFU;
+    static constexpr std::uint32_t GC_UNREGISTERED = UINT32_MAX;
     mutable std::uint32_t ref_state{GC_NO_BUFFER};
-    mutable bool gc_registered_{false};
+    std::uint32_t gc_registry_index_{GC_UNREGISTERED};
     void release_slow(std::uint32_t remaining) const;
+    friend void luax_gc_register(LuaRefCounted*);
+    friend void luax_gc_unregister(LuaRefCounted*) noexcept;
 public:
+    LuaRefCounted() = default;
+    // Each copy starts with an independent reference count and registry position.
+    LuaRefCounted(const LuaRefCounted&) noexcept {}
+    LuaRefCounted& operator=(const LuaRefCounted&) noexcept { return *this; }
     virtual ~LuaRefCounted() {
-        if (gc_registered_) luax_gc_unregister(this);
+        if (gc_is_registered()) luax_gc_unregister(this);
     }
     LUAX_FORCE_INLINE void retain() const { ++ref_state; }
     LUAX_FORCE_INLINE void release() const {
@@ -106,42 +113,26 @@ public:
     bool gc_is_buffered() const noexcept { return (ref_state & GC_NO_BUFFER) != 0; }
     void gc_set_buffered(bool value) const noexcept {
         if (value) ref_state |= GC_NO_BUFFER;
-        else if (gc_registered_) ref_state &= ~GC_NO_BUFFER;
+        else if (gc_is_registered()) ref_state &= ~GC_NO_BUFFER;
     }
-    bool gc_is_registered() const noexcept { return gc_registered_; }
-    void gc_set_registered(bool value) const noexcept {
-        gc_registered_ = value;
-        if (value) {
-            ref_state &= ~GC_NO_BUFFER;
-        } else {
-            ref_state |= GC_NO_BUFFER;
-        }
-    }
+    bool gc_is_registered() const noexcept { return gc_registry_index_ != GC_UNREGISTERED; }
 };
 
 class LuaValue {
     uint64_t data;
 
+    LUAX_FORCE_INLINE LuaRefCounted* reference() const {
+        // Interned strings have a tagged pointer. Ref-counted objects are aligned.
+        if (data < TAG_STRING || data >= TAG_CFUNC || (data & 1ULL)) return nullptr;
+        return reinterpret_cast<LuaRefCounted*>(data & PAYLOAD_MASK);
+    }
+
     LUAX_FORCE_INLINE void retain() const {
-        if (data < NAN_MASK) return;
-        uint64_t tag = data & TAG_MASK;
-        if (tag >= TAG_STRING && tag <= TAG_CORO) {
-            uint64_t ptr_val = data & PAYLOAD_MASK;
-            if (tag == TAG_STRING && (ptr_val & 1ULL)) return; // Static/pooled string, no retain
-            auto* ptr = reinterpret_cast<LuaRefCounted*>(ptr_val);
-            if (ptr) ptr->retain();
-        }
+        if (auto* ptr = reference()) ptr->retain();
     }
 
     LUAX_FORCE_INLINE void release() const {
-        if (data < NAN_MASK) return;
-        uint64_t tag = data & TAG_MASK;
-        if (tag >= TAG_STRING && tag <= TAG_CORO) {
-            uint64_t ptr_val = data & PAYLOAD_MASK;
-            if (tag == TAG_STRING && (ptr_val & 1ULL)) return; // Static/pooled string, no release
-            auto* ptr = reinterpret_cast<LuaRefCounted*>(ptr_val);
-            if (ptr) ptr->release();
-        }
+        if (auto* ptr = reference()) ptr->release();
     }
 
 public:
@@ -215,6 +206,9 @@ public:
     }
 
     LUAX_FORCE_INLINE bool is_nil() const { return (data & TAG_MASK) == TAG_NIL; }
+    LUAX_FORCE_INLINE bool is_number() const {
+        return data < NAN_MASK || (data & TAG_MASK) == TAG_INTEGER;
+    }
     
     template <typename T> T get() const;
     bool operator==(const LuaValue& other) const;
@@ -254,7 +248,7 @@ public:
 	using const_reverse_iterator = std::reverse_iterator<const_iterator>;
 	static constexpr size_type INLINE_CAPACITY = 4;
 
-	LuaSmallResults() noexcept : inline_storage_{} {}
+	LuaSmallResults() noexcept {}
 	explicit LuaSmallResults(size_type count) { resize(count); }
 	LuaSmallResults(size_type count, const LuaValue& value) { assign(count, value); }
 	template <typename InputIt, std::enable_if_t<!std::is_integral_v<InputIt>, int> = 0>
@@ -382,6 +376,15 @@ public:
 		if (spilled_) overflow_.pop_back();
 		else inline_data()[size_ - 1].~LuaValue();
 		--size_;
+	}
+
+	template <size_type Count>
+	void assign_inline(LuaValue (&&values)[Count]) {
+		static_assert(Count <= INLINE_CAPACITY);
+		clear();
+		for (size_type index = 0; index < Count; ++index)
+			new (inline_data() + index) LuaValue(std::move(values[index]));
+		size_ = Count;
 	}
 
 	void assign(std::initializer_list<LuaValue> values) { assign(values.begin(), values.end()); }

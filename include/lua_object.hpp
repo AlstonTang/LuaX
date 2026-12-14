@@ -79,6 +79,7 @@ public:
 	[[nodiscard]] Status status() const noexcept;
 	[[nodiscard]] bool done() const noexcept;
 	[[nodiscard]] bool yielded() const noexcept;
+	[[nodiscard]] const LuaSmallResults* yielded_values() const noexcept;
 	LuaSmallResults& results() &;
 	const LuaSmallResults& results() const &;
 	const LuaSmallResults& yielded_results() const;
@@ -746,7 +747,9 @@ public:
 	static const size_t SMALL_TABLE_THRESHOLD = 8; // Shrink threshold to keep small_props small
 
 	static LuaValue intern_key(const LuaValue& v) {
-		if (v.index() == INDEX_STRING) return intern(v.get<std::string_view>());
+		const auto raw = v.raw_data();
+		if ((raw & TAG_MASK) == TAG_STRING && !(raw & 1ULL))
+			return LuaValue(v.get<std::string_view>());
 		return v;
 	}
 
@@ -911,9 +914,15 @@ struct LuaMemberCache {
 
 	explicit LuaMemberCache(std::string_view name) : key(name) {}
 	LuaValue get_slow(LuaObject* base);
-	LuaValue get(const LuaValue& base);
+	LuaValue get_non_table(const LuaValue& base);
+	LUAX_FORCE_INLINE LuaValue get(const LuaValue& base) {
+		const auto raw = base.raw_data();
+		if ((raw & TAG_MASK) == TAG_OBJECT) [[likely]]
+			return get(reinterpret_cast<LuaObject*>(raw & PAYLOAD_MASK));
+		return get_non_table(base);
+	}
 	void set_slow(LuaObject* base, const LuaValue& new_value);
-	void set(LuaObject* base, const LuaValue& new_value) {
+	LUAX_FORCE_INLINE void set(LuaObject* base, const LuaValue& new_value) {
 		if (base && base == object && value && value_owner == base && !new_value.is_nil() &&
 			base->layout_version == object_version) [[likely]] {
 			*value = new_value;
@@ -922,15 +931,16 @@ struct LuaMemberCache {
 		}
 		set_slow(base, new_value);
 	}
-	void set(const LuaValue& base, const LuaValue& new_value) {
+	LUAX_FORCE_INLINE void set(const LuaValue& base, const LuaValue& new_value) {
 		set(get_object(base), new_value);
 	}
 	LUAX_FORCE_INLINE LuaValue get(LuaObject* base) {
 		if (base && base == object && value &&
-			base->layout_version == object_version && value_owner &&
-			value_owner->layout_version == value_owner_version &&
-			base->metatable == metatable &&
-			(!metatable || metatable->semantic_version == metatable_version)) [[likely]] {
+			base->layout_version == object_version &&
+			(value_owner == base ||
+				(base->metatable == metatable &&
+				 metatable->semantic_version == metatable_version &&
+				 value_owner->layout_version == value_owner_version))) [[likely]] {
 			return *value;
 		}
 		return get_slow(base);
@@ -953,7 +963,7 @@ struct LuaAccessCache {
 			return *value;
 		return get_slow(base, lookup_key);
 	}
-	LuaValue get(const LuaValue& base, const LuaValue& lookup_key) {
+	LUAX_FORCE_INLINE LuaValue get(const LuaValue& base, const LuaValue& lookup_key) {
 		if (base.index() == INDEX_OBJECT) return get(base.get<LuaObject*>(), lookup_key);
 		return lua_get_member(base, lookup_key);
 	}
@@ -967,7 +977,7 @@ struct LuaAccessCache {
 		}
 		set_slow(base, lookup_key, new_value);
 	}
-	void set(const LuaValue& base, const LuaValue& lookup_key, const LuaValue& new_value) {
+	LUAX_FORCE_INLINE void set(const LuaValue& base, const LuaValue& lookup_key, const LuaValue& new_value) {
 		set(get_object(base), lookup_key, new_value);
 	}
 };
@@ -1752,8 +1762,11 @@ inline LuaValue operator-(const LuaValue& a) {
 	throw std::runtime_error("attempt to perform arithmetic on a " + get_lua_type_name(a) + " value");
 }
 
-inline LuaValue operator+(const LuaValue& a, const LuaValue& b) {
-	// Combined type key for single-branch dispatch
+// Keep the numeric hot path small at generated call sites.
+#if defined(__GNUC__) || defined(__clang__)
+[[gnu::noinline]]
+#endif
+inline LuaValue lua_add_non_doubles(const LuaValue& a, const LuaValue& b) {
 	const uint32_t dispatch = (static_cast<uint32_t>(a.index()) << 8) | static_cast<uint32_t>(b.index());
 
 	switch (dispatch) {
@@ -1766,12 +1779,15 @@ inline LuaValue operator+(const LuaValue& a, const LuaValue& b) {
 		case (INDEX_DOUBLE << 8) | INDEX_INTEGER:
 			return a.get<double>() + static_cast<double>(b.get<long long>());
 			
-		case (INDEX_DOUBLE << 8) | INDEX_DOUBLE:
-			return a.get<double>() + b.get<double>();
-
 		default: [[unlikely]]
 			return lua_arith_error_or_metamethod(a, b, LuaObject::Metamethod::Add);
 	}
+}
+
+LUAX_FORCE_INLINE LuaValue operator+(const LuaValue& a, const LuaValue& b) {
+	if (a.raw_data() < NAN_MASK && b.raw_data() < NAN_MASK) [[likely]]
+		return a.get<double>() + b.get<double>();
+	return lua_add_non_doubles(a, b);
 }
 // ... repeat pattern for - and * ...
 

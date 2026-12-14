@@ -40,7 +40,8 @@ namespace {
 
 struct LuaGCState {
 	std::mutex mutex;
-	std::unordered_set<LuaRefCounted*> objects;
+	// Each object stores its index so removal can swap in the last entry.
+	std::vector<LuaRefCounted*> objects;
 	std::unordered_set<LuaRefCounted*> candidates;
 	std::size_t allocated_bytes{0};
 	bool running{true};
@@ -123,8 +124,12 @@ void luax_gc_register(LuaRefCounted* object) {
 	if (!object) return;
 	auto& state = gc_state();
 	std::lock_guard<std::mutex> lock(state.mutex);
-	state.objects.insert(object);
-	object->gc_set_registered(true);
+	if (object->gc_is_registered()) return;
+	const auto index = state.objects.size();
+	if (index >= LuaRefCounted::GC_UNREGISTERED) throw std::length_error("LuaX object registry is full");
+	state.objects.push_back(object);
+	object->gc_registry_index_ = static_cast<std::uint32_t>(index);
+	object->gc_set_buffered(false);
 }
 
 void luax_gc_unregister(LuaRefCounted* object) noexcept {
@@ -132,9 +137,13 @@ void luax_gc_unregister(LuaRefCounted* object) noexcept {
 	try {
 		auto& state = gc_state();
 		std::lock_guard<std::mutex> lock(state.mutex);
-		state.candidates.erase(object);
-		state.objects.erase(object);
-		object->gc_set_registered(false);
+		if (object->gc_is_buffered()) state.candidates.erase(object);
+		auto* last = state.objects.back();
+		state.objects[object->gc_registry_index_] = last;
+		last->gc_registry_index_ = object->gc_registry_index_;
+		state.objects.pop_back();
+		object->gc_registry_index_ = LuaRefCounted::GC_UNREGISTERED;
+		object->gc_set_buffered(true);
 	} catch (...) {
 		// Destructors must not throw. A process that cannot lock the collector
 		// during teardown is already unable to perform useful collection work.
@@ -146,7 +155,7 @@ void luax_gc_buffer(LuaRefCounted* object) noexcept {
 	try {
 		auto& state = gc_state();
 		std::lock_guard<std::mutex> lock(state.mutex);
-		if (!state.collecting && state.running && state.objects.contains(object)) {
+		if (!state.collecting && state.running && object->gc_is_registered()) {
 			state.candidates.insert(object);
 			object->gc_set_buffered(true);
 		}
@@ -158,11 +167,20 @@ void luax_gc_buffer(LuaRefCounted* object) noexcept {
 
 void luax_gc_allocation_checkpoint(std::size_t bytes) {
 	constexpr std::size_t ALLOCATION_THRESHOLD = 1024 * 1024;
+	constexpr std::size_t ALLOCATION_BATCH = 16 * 1024;
+	thread_local std::size_t pending_bytes = 0;
+	// Charge small allocations together to keep the collector mutex off the
+	// allocation fast path. Each allocating thread can defer under one batch.
+	if (bytes < ALLOCATION_BATCH - pending_bytes) {
+		pending_bytes += bytes;
+		return;
+	}
 	bool run_step = false;
 	{
 		auto& state = gc_state();
 		std::lock_guard<std::mutex> lock(state.mutex);
-		state.allocated_bytes += bytes;
+		state.allocated_bytes += bytes + pending_bytes;
+		pending_bytes = 0;
 		if (state.running && !state.collecting &&
 			state.allocated_bytes >= ALLOCATION_THRESHOLD) {
 			state.allocated_bytes = 0;
@@ -179,7 +197,7 @@ std::size_t luax_gc_collect() {
 		std::lock_guard<std::mutex> lock(state.mutex);
 		if (state.collecting) return 0;
 		state.collecting = true;
-		nodes.assign(state.objects.begin(), state.objects.end());
+		nodes = state.objects;
 		for (auto* candidate : state.candidates) candidate->gc_set_buffered(false);
 		state.candidates.clear();
 	}
@@ -210,7 +228,7 @@ std::size_t luax_gc_step(std::size_t budget) {
 		for (auto iterator = state.candidates.begin();
 			iterator != state.candidates.end() && seeds.size() < budget;) {
 			(*iterator)->gc_set_buffered(false);
-			if (state.objects.contains(*iterator)) seeds.push_back(*iterator);
+			seeds.push_back(*iterator);
 			iterator = state.candidates.erase(iterator);
 		}
 	}
@@ -570,7 +588,6 @@ LuaValue LuaMemberCache::get_slow(LuaObject* base) {
 	value_owner = nullptr;
 	if (!base) return LuaValue();
 
-	LuaValue result = base->get_item(key);
 	LuaValue* own = base->find_prop(key);
 	if (own && !own->is_nil()) {
 		object = base;
@@ -580,27 +597,28 @@ LuaValue LuaMemberCache::get_slow(LuaObject* base) {
 		object_version = base->layout_version;
 		metatable = base->metatable;
 		metatable_version = metatable ? metatable->semantic_version : 0;
-	} else if (base->metatable) {
-		const LuaValue& index = base->get_metamethod(LuaObject::Metamethod::Index);
-		if (index.index() == INDEX_OBJECT) {
-			auto* target = index.get<LuaObject*>();
-			LuaValue* inherited = target->find_prop(key);
-			if (inherited && !inherited->is_nil()) {
-				object = base;
-				value = inherited;
-				value_owner = target;
-				value_owner_version = target->layout_version;
-				object_version = base->layout_version;
-				metatable = base->metatable;
-				metatable_version = metatable->semantic_version;
-			}
-		}
+		return *own;
 	}
-	return result;
+	if (own || !base->metatable) return LuaValue();
+	const LuaValue index = base->get_metamethod(LuaObject::Metamethod::Index);
+	if (index.index() == INDEX_FUNCTION || index.index() == INDEX_CFUNCTION)
+		return lua_call2(index, LuaValue(base), key);
+	if (index.index() != INDEX_OBJECT) return LuaValue();
+
+	auto* target = index.get<LuaObject*>();
+	LuaValue* inherited = target->find_prop(key);
+	if (!inherited || inherited->is_nil()) return base->get_item(key);
+	object = base;
+	value = inherited;
+	value_owner = target;
+	value_owner_version = target->layout_version;
+	object_version = base->layout_version;
+	metatable = base->metatable;
+	metatable_version = metatable->semantic_version;
+	return *inherited;
 }
 
-LuaValue LuaMemberCache::get(const LuaValue& base) {
-	if (base.index() == INDEX_OBJECT) return get(base.get<LuaObject*>());
+LuaValue LuaMemberCache::get_non_table(const LuaValue& base) {
 	return lua_get_member(base, key);
 }
 
@@ -630,7 +648,7 @@ LuaValue LuaAccessCache::get_slow(LuaObject* base, const LuaValue& lookup_key) {
 	LuaValue result = base->get_item(lookup_key);
 	LuaValue* own = base->find_prop(lookup_key);
 	if (own && !own->is_nil()) {
-		key = LuaObject::intern_key(lookup_key);
+		key = lookup_key;
 		object = base;
 		value = own;
 		object_version = base->layout_version;
@@ -647,7 +665,7 @@ void LuaAccessCache::set_slow(LuaObject* base, const LuaValue& lookup_key, const
 	base->set_item(lookup_key, new_value);
 	LuaValue* own = base->find_prop(lookup_key);
 	if (own && !own->is_nil()) {
-		key = LuaObject::intern_key(lookup_key);
+		key = lookup_key;
 		object = base;
 		value = own;
 		object_version = base->layout_version;
@@ -675,19 +693,16 @@ LuaValue LuaObject::get_item_internal(const LuaValue& key, int depth) {
 	// If no metatable exists, we can stop immediately without checking atomics
 	if (!metatable) return LuaValue();
 
-	auto [idx_meta, _] = get_cached_metamethods();
-	if (idx_meta->index() == INDEX_NIL) return LuaValue();
+	const auto& index = get_metamethod(Metamethod::Index);
 
-	switch (idx_meta->index()) {
+	switch (index.index()) {
 		case INDEX_OBJECT: {
-			auto* next_obj = idx_meta->get<LuaObject*>();
+			auto* next_obj = index.get<LuaObject*>();
 			return next_obj->get_item_internal(key, depth + 1);
 		}
-		case INDEX_FUNCTION: {
-			return lua_call2(*idx_meta, LuaValue(this), key);
-		}
+		case INDEX_FUNCTION:
 		case INDEX_CFUNCTION: {
-			return lua_call2(*idx_meta, LuaValue(this), key);
+			return lua_call2(index, LuaValue(this), key);
 		}
 		default:
 			break;
@@ -696,52 +711,64 @@ LuaValue LuaObject::get_item_internal(const LuaValue& key, int depth) {
 	return LuaValue();
 }
 
+namespace {
+
+// Ordinary reads and operators can complete without creating a coroutine frame.
+LuaTask completed_value(LuaValue value) {
+	LuaSmallResults result;
+	result.push_back(std::move(value));
+	return LuaTask(std::move(result));
+}
+
+enum class MetamethodResult { Value, Truthy, Falsy };
+
+LuaTask call_value_metamethod(
+	LuaCallContext& context, LuaValue handler, LuaSmallResults args,
+	MetamethodResult conversion = MetamethodResult::Value) {
+	auto values = co_await lua_call_async(context, handler, args.data(), args.size());
+	LuaValue value = values.empty() ? LuaValue() : std::move(values[0]);
+	if (conversion != MetamethodResult::Value) {
+		value = LuaValue(is_lua_truthy(value) == (conversion == MetamethodResult::Truthy));
+	}
+	LuaSmallResults result;
+	result.push_back(std::move(value));
+	co_return result;
+}
+
+} // namespace
+
 LuaTask lua_get_member_async(
 	LuaCallContext& context, LuaValue base, LuaValue key, int depth) {
-	LuaSmallResults result;
-	if (depth > 100) {
-		result.push_back(LuaValue());
-		co_return result;
-	}
-
-	if (base.index() == INDEX_STRING) {
-		result.push_back(lua_get_member(base, key));
-		co_return result;
-	}
-	if (base.index() != INDEX_OBJECT) {
-		throw std::runtime_error(
-			"attempt to index a " + get_lua_type_name(base) + " value");
-	}
-
-	auto* object = base.get<LuaObject*>();
-	if (key.index() == INDEX_INTEGER) {
-		const auto index = key.get<long long>();
-		if (index >= 1 && index <= static_cast<long long>(object->array_part.size())) {
-			const auto& own = object->array_part[static_cast<size_t>(index - 1)];
-			if (!own.is_nil()) {
-				result.push_back(own);
-				co_return result;
+	try {
+		for (; depth <= 100; ++depth) {
+			if (base.index() == INDEX_STRING) return completed_value(lua_get_member(base, key));
+			if (base.index() != INDEX_OBJECT) {
+				throw std::runtime_error(
+					"attempt to index a " + get_lua_type_name(base) + " value");
 			}
+
+			auto* object = base.get<LuaObject*>();
+			if (key.index() == INDEX_INTEGER) {
+				const auto index = key.get<long long>();
+				if (index >= 1 && index <= static_cast<long long>(object->array_part.size())) {
+					const auto& own = object->array_part[static_cast<size_t>(index - 1)];
+					if (!own.is_nil()) return completed_value(own);
+				}
+			}
+			if (auto* own = object->find_prop(key); own && !own->is_nil())
+				return completed_value(*own);
+
+			LuaValue index = object->get_metamethod(LuaObject::Metamethod::Index);
+			if (index.index() == INDEX_FUNCTION || index.index() == INDEX_CFUNCTION) {
+				return call_value_metamethod(context, std::move(index), {base, key});
+			}
+			if (index.index() != INDEX_OBJECT) break;
+			base = std::move(index);
 		}
+		return completed_value(LuaValue());
+	} catch (...) {
+		return LuaTask(std::current_exception());
 	}
-	if (auto* own = object->find_prop(key); own && !own->is_nil()) {
-		result.push_back(*own);
-		co_return result;
-	}
-
-	const LuaValue index = object->get_metamethod(LuaObject::Metamethod::Index);
-	if (index.index() == INDEX_OBJECT) {
-		co_return co_await lua_get_member_async(context, index, std::move(key), depth + 1);
-	}
-	if (index.index() == INDEX_FUNCTION || index.index() == INDEX_CFUNCTION) {
-		const LuaValue args[] = {base, key};
-		auto values = co_await lua_call_async(context, index, args, 2);
-		result.push_back(values.empty() ? LuaValue() : std::move(values[0]));
-		co_return result;
-	}
-
-	result.push_back(LuaValue());
-	co_return result;
 }
 
 LuaTask lua_set_member_async(
@@ -786,15 +813,10 @@ LuaValue async_metamethod(const LuaValue& value, LuaObject::Metamethod method) {
 	return value.get<LuaObject*>()->get_metamethod(method);
 }
 
-LuaSmallResults one_async_result(LuaValue value) {
-	LuaSmallResults result;
-	result.push_back(std::move(value));
-	return result;
-}
 }
 
 LuaTask lua_binary_operation_async(
-	LuaCallContext& context, LuaAsyncBinaryOp operation, LuaValue left, LuaValue right) {
+	LuaCallContext& context, LuaAsyncBinaryOp operation, LuaValue left, LuaValue right) try {
 	LuaObject::Metamethod method = LuaObject::Metamethod::Add;
 	bool reverse = false;
 	bool comparison = false;
@@ -825,44 +847,45 @@ LuaTask lua_binary_operation_async(
 		if (handler.is_nil() || other.is_nil() || handler != other) handler = LuaValue();
 	}
 	if (handler.index() == INDEX_FUNCTION || handler.index() == INDEX_CFUNCTION) {
-		const LuaValue args[] = {reverse ? right : left, reverse ? left : right};
-		auto values = co_await lua_call_async(context, handler, args, 2);
-		LuaValue value = values.empty() ? LuaValue() : std::move(values[0]);
-		if (comparison) value = LuaValue(invert ? !is_lua_truthy(value) : is_lua_truthy(value));
-		co_return one_async_result(std::move(value));
+		auto conversion = MetamethodResult::Value;
+		if (comparison) conversion = invert ? MetamethodResult::Falsy : MetamethodResult::Truthy;
+		return call_value_metamethod(
+			context, std::move(handler), {reverse ? right : left, reverse ? left : right}, conversion);
 	}
 
 	switch (operation) {
-		case LuaAsyncBinaryOp::Add: co_return one_async_result(left + right);
-		case LuaAsyncBinaryOp::Sub: co_return one_async_result(left - right);
-		case LuaAsyncBinaryOp::Mul: co_return one_async_result(left * right);
-		case LuaAsyncBinaryOp::Div: co_return one_async_result(left / right);
-		case LuaAsyncBinaryOp::IDiv: co_return one_async_result(lua_floor_div(left, right));
-		case LuaAsyncBinaryOp::Mod: co_return one_async_result(lua_mod(left, right));
-		case LuaAsyncBinaryOp::Pow: co_return one_async_result(lua_power(left, right));
-		case LuaAsyncBinaryOp::Concat: co_return one_async_result(lua_concat(left, right));
-		case LuaAsyncBinaryOp::Eq: co_return one_async_result(LuaValue(lua_equals(left, right)));
-		case LuaAsyncBinaryOp::Ne: co_return one_async_result(LuaValue(!lua_equals(left, right)));
-		case LuaAsyncBinaryOp::Lt: co_return one_async_result(LuaValue(lua_less_than(left, right)));
-		case LuaAsyncBinaryOp::Gt: co_return one_async_result(LuaValue(lua_greater_than(left, right)));
-		case LuaAsyncBinaryOp::Le: co_return one_async_result(LuaValue(lua_less_equals(left, right)));
-		case LuaAsyncBinaryOp::Ge: co_return one_async_result(LuaValue(lua_greater_equals(left, right)));
+		case LuaAsyncBinaryOp::Add: return completed_value(left + right);
+		case LuaAsyncBinaryOp::Sub: return completed_value(left - right);
+		case LuaAsyncBinaryOp::Mul: return completed_value(left * right);
+		case LuaAsyncBinaryOp::Div: return completed_value(left / right);
+		case LuaAsyncBinaryOp::IDiv: return completed_value(lua_floor_div(left, right));
+		case LuaAsyncBinaryOp::Mod: return completed_value(lua_mod(left, right));
+		case LuaAsyncBinaryOp::Pow: return completed_value(lua_power(left, right));
+		case LuaAsyncBinaryOp::Concat: return completed_value(lua_concat(left, right));
+		case LuaAsyncBinaryOp::Eq: return completed_value(LuaValue(lua_equals(left, right)));
+		case LuaAsyncBinaryOp::Ne: return completed_value(LuaValue(!lua_equals(left, right)));
+		case LuaAsyncBinaryOp::Lt: return completed_value(LuaValue(lua_less_than(left, right)));
+		case LuaAsyncBinaryOp::Gt: return completed_value(LuaValue(lua_greater_than(left, right)));
+		case LuaAsyncBinaryOp::Le: return completed_value(LuaValue(lua_less_equals(left, right)));
+		case LuaAsyncBinaryOp::Ge: return completed_value(LuaValue(lua_greater_equals(left, right)));
 	}
-	co_return one_async_result(LuaValue());
+	return completed_value(LuaValue());
+} catch (...) {
+	return LuaTask(std::current_exception());
 }
 
 LuaTask lua_unary_operation_async(
-	LuaCallContext& context, LuaAsyncUnaryOp operation, LuaValue value) {
+	LuaCallContext& context, LuaAsyncUnaryOp operation, LuaValue value) try {
 	const auto method = operation == LuaAsyncUnaryOp::Neg ?
 		LuaObject::Metamethod::Unm : LuaObject::Metamethod::Len;
 	LuaValue handler = async_metamethod(value, method);
 	if (handler.index() == INDEX_FUNCTION || handler.index() == INDEX_CFUNCTION) {
-		const LuaValue args[] = {value};
-		auto values = co_await lua_call_async(context, handler, args, 1);
-		co_return one_async_result(values.empty() ? LuaValue() : std::move(values[0]));
+		return call_value_metamethod(context, std::move(handler), {value});
 	}
-	if (operation == LuaAsyncUnaryOp::Neg) co_return one_async_result(-value);
-	co_return one_async_result(lua_get_length(value));
+	if (operation == LuaAsyncUnaryOp::Neg) return completed_value(-value);
+	return completed_value(lua_get_length(value));
+} catch (...) {
+	return LuaTask(std::current_exception());
 }
 
 void LuaObject::set_item(const LuaValue& key, const LuaValue& value) {
@@ -1897,9 +1920,13 @@ LuaTask::handle_type LuaTask::active_leaf() const noexcept {
 }
 
 bool LuaTask::yielded() const noexcept {
-	if (yield_request_) return true;
+	return yielded_values() != nullptr;
+}
+
+const LuaSmallResults* LuaTask::yielded_values() const noexcept {
+	if (yield_request_) return &results_;
 	auto leaf = active_leaf();
-	return leaf && leaf.promise().has_yielded;
+	return leaf && leaf.promise().has_yielded ? &leaf.promise().yielded_values : nullptr;
 }
 
 LuaSmallResults& LuaTask::results() & {
@@ -1911,10 +1938,9 @@ const LuaSmallResults& LuaTask::results() const & {
 }
 
 const LuaSmallResults& LuaTask::yielded_results() const {
-	if (yield_request_) return results_;
+	if (const auto* values = yielded_values()) return *values;
 	static const LuaSmallResults empty;
-	auto leaf = active_leaf();
-	return leaf && leaf.promise().has_yielded ? leaf.promise().yielded_values : empty;
+	return empty;
 }
 
 LuaSmallResults LuaTask::take_results() {

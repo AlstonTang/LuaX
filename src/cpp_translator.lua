@@ -641,13 +641,34 @@ register_handler("binary_expression", function(ctx, node, depth)
 			["%"]="Mod", ["^"]="Pow", [".."]="Concat", ["=="]="Eq", ["~="]="Ne",
 			["<"]="Lt", [">"]="Gt", ["<="]="Le", [">="]="Ge",
 		}
-		local left = translate_node(ctx, node[5][1], depth + 1)
-		local right = translate_node(ctx, node[5][2], depth + 1)
 		local temp = "operation_res_" .. ctx:get_unique_id()
-		ctx:add_statement(ctx:frame_snapshot_code())
+		local numeric_fast_path = operator == "+" or operator == "-" or operator == "*"
+		if numeric_fast_path then ctx:add_statement("LuaValue " .. temp .. ";\n{\n") end
+		local left = translate_node(ctx, node[5][1], depth + 1)
+		if numeric_fast_path then
+			ctx:add_statement("LuaValue " .. temp .. "_left = " .. left .. ";\n")
+			left = temp .. "_left"
+			if node[5][2][1] ~= "number" then
+				ctx:add_statement(ctx:frame_root_value_guard_code(left))
+			end
+		end
+		local right = translate_node(ctx, node[5][2], depth + 1)
+		if numeric_fast_path then
+			ctx:add_statement("LuaValue " .. temp .. "_right = " .. right .. ";\n")
+			right = temp .. "_right"
+			ctx:add_statement(ctx:frame_snapshot_code())
+			ctx:add_statement("if (" .. left .. ".is_number() && " .. right .. ".is_number()) {\n")
+			ctx:add_statement(temp .. " = " .. left .. " " .. operator .. " " .. right .. ";\n")
+			ctx:add_statement("} else {\n")
+			left = "std::move(" .. left .. ")"
+			right = "std::move(" .. right .. ")"
+		end
+		if not numeric_fast_path then ctx:add_statement(ctx:frame_snapshot_code()) end
 		ctx:add_statement(ctx:use_ret_buf() .. " = co_await lua_binary_operation_async(_call_context, " ..
 			"LuaAsyncBinaryOp::" .. operation_names[operator] .. ", " .. left .. ", " .. right .. ");\n")
-		ctx:add_statement("LuaValue " .. temp .. " = get_return_value(" .. ctx:use_ret_buf() .. ", 0);\n")
+		ctx:add_statement((numeric_fast_path and "" or "LuaValue ") .. temp ..
+			" = get_return_value(" .. ctx:use_ret_buf() .. ", 0);\n")
+		if numeric_fast_path then ctx:add_statement("}\n}\n") end
 		local comparisons = { ["=="]=true, ["~="]=true, ["<"]=true, [">"]=true, ["<="]=true, [">="]=true }
 		if comparisons[operator] then return "is_lua_truthy(" .. temp .. ")", "bool" end
 		return temp, "LuaValue"
@@ -980,7 +1001,7 @@ register_handler("table_constructor", function(ctx, node, depth)
 		if value_child then
 			local key_part
 			if key_child[1] == "identifier" then
-				key_part = '{LuaObject::intern("' .. key_child[3] .. '"), '
+				key_part = "{" .. ctx:get_string_cache(key_child[3]) .. ", "
 			else
 				key_part = "{" .. translate_node(ctx, key_child, depth + 1) .. ", "
 			end
@@ -2499,34 +2520,33 @@ register_handler("return_statement", function(ctx, node, depth)
 			local stmts = ctx:flush_statements()
 			return cpp_code .. stmts .. "return " .. val .. ";\n"
 		else
-			local num_exprs = #(expr_list_node[5] or empty_table)
-			local eval_stmts = ""
-			local push_stmts = ""
-			
-			if num_exprs > 1 then
-				push_stmts = "out_result.clear();\n"
+			local values = {}
+			local num_exprs = #expr_list_node[5]
+			for i, expr_node in ipairs(expr_list_node[5]) do
+				values[i] = translate_node(ctx, expr_node, depth + 1, { multiret = i == num_exprs })
+				cpp_code = cpp_code .. ctx:flush_statements()
 			end
-			
-			for i, expr_node in ipairs(expr_list_node[5] or empty_table) do
-				local is_last = (i == num_exprs)
-				local val = translate_node(ctx, expr_node, depth + 1, { multiret = is_last })
-				eval_stmts = eval_stmts .. ctx:flush_statements()
-				
-				if is_last and val == RET_BUF_NAME then
-					if num_exprs == 1 then
-                        push_stmts = push_stmts .. "out_result = std::move(" .. RET_BUF_NAME .. ");\n"
-                    else
-                        push_stmts = push_stmts .. "out_result.insert(out_result.end(), std::make_move_iterator(" .. RET_BUF_NAME .. ".begin()), std::make_move_iterator(" .. RET_BUF_NAME .. ".end()));\n"
-                    end
+
+			local expand_last = values[num_exprs] == RET_BUF_NAME
+			if num_exprs == 1 then
+				if expand_last then
+					cpp_code = cpp_code .. "out_result = std::move(" .. RET_BUF_NAME .. ");\n"
 				else
-					if num_exprs == 1 then
-                        push_stmts = push_stmts .. "out_result.assign(1, " .. val .. ");\n"
-                    else
-                        push_stmts = push_stmts .. "out_result.push_back(" .. val .. ");\n"
-                    end
+					cpp_code = cpp_code .. "out_result.assign(1, " .. values[1] .. ");\n"
+				end
+			elseif not expand_last and num_exprs <= 4 then
+				cpp_code = cpp_code .. "out_result.assign_inline({" .. table.concat(values, ", ") .. "});\n"
+			else
+				if expand_last then values[num_exprs] = nil end
+				cpp_code = cpp_code .. "out_result.clear();\n"
+				for _, value in ipairs(values) do
+					cpp_code = cpp_code .. "out_result.push_back(" .. value .. ");\n"
+				end
+				if expand_last then
+					cpp_code = cpp_code .. "out_result.insert(out_result.end(), std::make_move_iterator(" ..
+						RET_BUF_NAME .. ".begin()), std::make_move_iterator(" .. RET_BUF_NAME .. ".end()));\n"
 				end
 			end
-			cpp_code = cpp_code .. eval_stmts .. push_stmts
 		end
 	else
 		if not ctx.specialized_return_mode then

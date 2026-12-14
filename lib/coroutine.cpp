@@ -269,11 +269,11 @@ void LuaCoroutine::resume(
 			root_task.resume(resume_args, n_resume_args);
 		}
 
-		out.clear();
-		out.push_back(LuaValue(true));
-		if (root_task.yielded()) {
-			const auto& yielded = root_task.yielded_results();
-			out.insert(out.end(), yielded.begin(), yielded.end());
+		if (const auto* yielded = root_task.yielded_values()) {
+			out.clear();
+			out.reserve(yielded->size() + 1);
+			out.push_back(LuaValue(true));
+			for (const auto& value : *yielded) out.push_back(value);
 			status = Status::SUSPENDED;
 			return;
 		}
@@ -281,9 +281,11 @@ void LuaCoroutine::resume(
 		if (!root_task.done()) {
 			throw std::runtime_error("coroutine suspended without yielding");
 		}
-		root_task.rethrow_if_failed();
 		auto completed = root_task.take_results();
-		out.insert(out.end(), completed.begin(), completed.end());
+		out.clear();
+		out.reserve(completed.size() + 1);
+		out.push_back(LuaValue(true));
+		for (auto& value : completed) out.push_back(std::move(value));
 		status = Status::DEAD;
 	} catch (const std::exception& error) {
 		status = Status::DEAD;
