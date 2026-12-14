@@ -19,6 +19,45 @@ for i = 1, 16 do t["k" .. i] = i end
 for i = 1, 8 do t["k" .. i] = nil end
 check(t[9] == 18 and t.k16 == 16, "array/hash transitions")
 
+local function field(row) return row.x end
+local row = { x = 4 }
+check(field(row) == 4, "inline property")
+row.y = 5
+row.x = 6
+check(field(row) == 6, "cached property after inline storage migration")
+
+local source = { value = 10 }
+local immediate = function(n) return source.value + n end
+check(immediate(2) == 12, "local closure call")
+source.value = 20
+check(immediate(2) == 22, "local closure still sees table writes")
+
+local escaped = function(n) return source.value + n end
+local function invoke_escaped() return escaped(3) end
+check(invoke_escaped() == 23, "function used by a nested closure")
+local alias = escaped
+escaped = function(n) return n end
+check(alias(4) == 24 and escaped(4) == 4, "function alias survives reassignment")
+
+local function many_values() return 1, nil, 3, 4, 5, 6 end
+local first, second, third = many_values()
+check(first == 1 and second == nil and third == 3, "prefix of spilled results")
+local function few_values() return 7 end
+local only, missing = few_values()
+check(only == 7 and missing == nil, "padding a short result list")
+
+local result_state = { evaluations = 0 }
+local function counted(value)
+    result_state.evaluations = result_state.evaluations + 1
+    return value
+end
+local function fixed_values(value) return value, counted(value + 1), nil end
+local scalar = fixed_values(8)
+check(scalar == 8 and result_state.evaluations == 1, "scalar call evaluates every return expression")
+local fixed_first, fixed_second, fixed_nil, fixed_missing = fixed_values(9)
+check(fixed_first == 9 and fixed_second == 10 and fixed_nil == nil and fixed_missing == nil,
+    "unpacking a fixed list with nils")
+
 local inherited = { answer = 41 }
 local indexed = setmetatable({}, { __index = inherited })
 check(indexed.answer == 41, "table __index")
@@ -47,11 +86,16 @@ check(rawget(redirected, "a") == nil and writes.a == 12, "functional __newindex 
 
 local mt = { __index = function() return 1 end }
 local changing = setmetatable({}, mt)
-check(changing.missing == 1, "initial metamethod")
+local function read_missing(object) return object.missing end
+check(read_missing(changing) == 1 and read_missing(changing) == 1, "initial and cached metamethod")
 mt.__index = function() return 2 end
-check(changing.missing == 2, "mutated metamethod field")
+check(read_missing(changing) == 2, "mutated metamethod field")
+changing.missing = 4
+check(read_missing(changing) == 4, "own slot takes precedence over a cached metamethod")
+changing.missing = nil
+check(read_missing(changing) == 2, "deleting the own slot restores the metamethod")
 setmetatable(changing, { __index = function() return 3 end })
-check(changing.missing == 3, "metatable replacement")
+check(read_missing(changing) == 3, "metatable replacement")
 
 local call_state = { count = 0 }
 local callable_mt = { __call = function(self, value)

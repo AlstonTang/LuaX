@@ -1,6 +1,7 @@
 #ifndef LUA_VALUE_HPP
 #define LUA_VALUE_HPP
 
+#include <array>
 #include <string>
 #include <string_view>
 #include <memory>
@@ -160,6 +161,7 @@ public:
     LuaValue(LuaCoroutine* coro);
     LuaValue(LuaCFunction cfunc) : data(TAG_CFUNC | (reinterpret_cast<uint64_t>(cfunc.ptr) & PAYLOAD_MASK)) {}
     LuaValue(const std::string& s);
+    LuaValue(std::string&& s);
     LuaValue(std::string_view sv);
     LuaValue(const char* s) : LuaValue(std::string_view(s ? s : "")) {}
 

@@ -589,12 +589,57 @@ end)
 -- Root and Block Handlers
 --------------------------------------------------------------------------------
 
+local function only_local_calls(node, name, inside_function)
+	local tag = node[1]
+	if (tag == "identifier" or tag == "function_declaration" or tag == "method_declaration") and
+		node[3] == name then return false end
+	local children = node[5] or empty_table
+	local first = 1
+	if not inside_function and tag == "call_expression" and
+		children[1][1] == "identifier" and children[1][3] == name then
+		first = 2
+	end
+	local nested = inside_function or tag == "function_expression" or
+		tag == "function_declaration" or tag == "method_declaration"
+	for i = first, #children do
+		if not only_local_calls(children[i], name, nested) then return false end
+	end
+	return true
+end
+
+local function local_function_expression(statements, index)
+	local statement = statements[index]
+	if statement[1] ~= "local_declaration" then return false end
+	local variables = statement[5][1][5]
+	local expressions = statement[5][2] and statement[5][2][5]
+	local expression = expressions and expressions[1]
+	if #variables ~= 1 or variables[1][1] ~= "identifier" or
+		not expression or #expressions ~= 1 or
+		not (expression[1] == "function_expression" or
+			(expression[1] == "function_declaration" and not expression[3])) then
+		return false
+	end
+	for i = index + 1, #statements do
+		if not only_local_calls(statements[i], variables[1][3], false) then return false end
+	end
+	return true
+end
+
+local function translate_statement_list(ctx, node, depth, separator, parts)
+	local statements = node[5] or empty_table
+	for i, statement in ipairs(statements) do
+		local opts
+		if not ctx.async_mode and local_function_expression(statements, i) then
+			opts = { direct_function_expression = true }
+		end
+		parts[#parts + 1] = translate_node(ctx, statement, depth + 1, opts)
+		if separator then parts[#parts + 1] = separator end
+	end
+end
+
 register_handler("Root", function(ctx, node, depth)
 	local parts = {}
-	for _, child in ipairs(node[5] or empty_table) do
-		table.insert(parts, translate_node(ctx, child, depth + 1))
-		table.insert(parts, "\n")
-	end
+	translate_statement_list(ctx, node, depth, "\n", parts)
 	return table.concat(parts)
 end)
 
@@ -604,9 +649,7 @@ register_handler("block", function(ctx, node, depth, opts)
 	
 	local saved_scope = ctx:save_scope()
 	local saved_frame_roots = ctx:save_frame_roots()
-	for _, child in ipairs(node[5] or empty_table) do
-		table.insert(parts, translate_node(ctx, child, depth + 1))
-	end
+	translate_statement_list(ctx, node, depth, nil, parts)
 	ctx:restore_scope(saved_scope)
 	ctx:restore_frame_roots(saved_frame_roots)
 	
@@ -1380,7 +1423,9 @@ register_handler("call_expression", function(ctx, node, depth, opts)
 	
 	-- Direct callable path: call the auto lambda directly without virtual dispatch
 	if is_direct_callable then
-		if not opts.multiret and not is_vector and direct_callable_info.has_specialized then
+		local packed = direct_callable_info.packed_return
+		local unpack_locally = not ctx.async_mode and opts.multiret and opts.unpack_locally and packed
+		if (not opts.multiret or unpack_locally) and not is_vector and direct_callable_info.has_specialized then
 			-- Use the specialized lambda for single-return, small arity calls
 			local specialized_args = args_code
 			if num_args ~= direct_callable_info.arity then
@@ -1396,6 +1441,8 @@ register_handler("call_expression", function(ctx, node, depth, opts)
 			end
 			local call_expr = direct_callable_info.specialized_name .. "(" .. specialized_args .. ")"
 			local result_type = direct_callable_info.native_signature and direct_callable_info.native_signature.return_type or "LuaValue"
+			if unpack_locally then return call_expr, "packed_results" end
+			if packed and not opts.discard then call_expr = "std::move(" .. call_expr .. "[0])" end
 			if opts.no_temp then
 				return call_expr, result_type
 			elseif opts.discard then
@@ -1430,9 +1477,14 @@ register_handler("call_expression", function(ctx, node, depth, opts)
 		end
 	end
 	
+	local coroutine_member = func_node[1] == "member_expression" and
+		func_node[5][1][1] == "identifier" and func_node[5][1][3] == "coroutine" and func_node[5][2][3]
 	if not opts.multiret and not is_vector and num_args <= 3 then
 		local call_expr
-		if is_known_local then
+		if not opts.discard and num_args == 1 and coroutine_member == "status" then
+			ctx.required_runtime_headers["coroutine"] = true
+			call_expr = "lua_coroutine_status(" .. translated_func_access .. ", " .. args_code .. ")"
+		elseif is_known_local then
 			call_expr = "get_callable(" .. translated_func_access .. ")->call" .. num_args .. "(" .. args_code .. ")"
 		else
 			call_expr = "lua_call" .. num_args .. "(" .. translated_func_access .. (args_code ~= "" and (", " .. args_code) or "") .. ")"
@@ -1452,6 +1504,10 @@ register_handler("call_expression", function(ctx, node, depth, opts)
 			ctx:add_statement("LuaValue " .. temp_var .. " = " .. call_expr .. ";\n")
 			return temp_var
 		end
+	elseif not is_vector and num_args == 2 and coroutine_member == "resume" then
+		ctx.required_runtime_headers["coroutine"] = true
+		ctx:add_statement("lua_coroutine_resume(" .. translated_func_access .. ", " ..
+			ctx:use_ret_buf() .. ", " .. args_code .. ");\n")
 	elseif is_vector then
 		if is_known_local then
 			ctx:add_statement("get_callable(" .. translated_func_access .. ")->call(" .. args_code .. ".data(), " .. args_code .. ".size(), " .. ctx:use_ret_buf() .. ");\n")
@@ -1697,7 +1753,7 @@ end)
 -- Declaration and Assignment Handlers
 --------------------------------------------------------------------------------
 
-register_handler("local_declaration", function(ctx, node, depth)
+register_handler("local_declaration", function(ctx, node, depth, opts)
 	local var_list_node = node[5][1]
 	local expr_list_node = node[5][2]
 	
@@ -1711,7 +1767,9 @@ register_handler("local_declaration", function(ctx, node, depth)
 		local var_node = var_list_node[5][1]
 		local var_name = sanitize_cpp_identifier(var_node[3])
 
-		if expr_node[1] == "call_expression" or expr_node[1] == "method_call_expression" then
+		if opts.direct_function_expression and not BuiltinCallHandlers[var_node[3]] then
+			return cpp_code .. ctx:emit_direct_local_function(expr_node, depth, var_node[3], nil, true)
+		elseif expr_node[1] == "call_expression" or expr_node[1] == "method_call_expression" then
 			local val, tp = translate_typed_node(ctx, expr_node, depth + 1, { multiret = false, no_temp = true })
 			local stmts = ctx:flush_statements()
 			
@@ -1781,10 +1839,16 @@ register_handler("local_declaration", function(ctx, node, depth)
 	for i = 1, num_exprs do
 		local expr_node = expr_list_node[5][i]
 		if has_function_call_expr and i == first_call_expr_index then
-			local ret_buf = translate_node(ctx, expr_node, depth + 1, { multiret = true })
+			local ret_buf, result_type = translate_typed_node(ctx, expr_node, depth + 1,
+				{ multiret = true, unpack_locally = true })
 			local stmts = ctx:flush_statements()
 			cpp_code = cpp_code .. stmts
-			function_call_results_var = ret_buf
+			if result_type == "packed_results" then
+				function_call_results_var = "packed_results_" .. ctx:get_unique_id()
+				cpp_code = cpp_code .. "auto " .. function_call_results_var .. " = " .. ret_buf .. ";\n"
+			else
+				function_call_results_var = ret_buf
+			end
 		else
 			local val, tp = translate_typed_node(ctx, expr_node, depth + 1)
 			local stmts = ctx:flush_statements()
@@ -2008,10 +2072,10 @@ local function copy_declaration_info(info)
 	return copy
 end
 
-local function translate_function_body(ctx, node, depth, native_signature)
+local function translate_function_body(ctx, node, depth, native_signature, stack_capture, packed_return)
 	local params_node = node[5][1]
 	local body_node = node[5][2]
-	local is_resumable = node:meta().resumable and true or false
+	local is_resumable = node:meta().resumable and not stack_capture
 	local saved_frame_root_names = ctx.frame_root_names
 	local saved_collect_frame_roots = ctx.collect_frame_roots
 	local outer_scope = ctx:save_scope()
@@ -2035,6 +2099,10 @@ local function translate_function_body(ctx, node, depth, native_signature)
 		environment_owner_name = environment_name .. "_owner"
 		local initializers = {}
 		local environment_index = 0
+		local function capture_access(index)
+			return "std::get<" .. index .. ">(" .. environment_name ..
+				(stack_capture and ")" or "->values)")
+		end
 		for _, name in ipairs(captured_names) do
 			local declaration = outer_scope[name]
 			local cpp_name = declaration.cpp_name or sanitize_cpp_identifier(name)
@@ -2050,8 +2118,7 @@ local function translate_function_body(ctx, node, depth, native_signature)
 				mapped.specialized_name = nil
 				if declaration.environment_owner then
 					initializers[#initializers + 1] = declaration.environment_owner
-					mapped.environment_owner = "std::get<" .. environment_index .. ">(" ..
-						environment_name .. "->values)"
+					mapped.environment_owner = capture_access(environment_index)
 					environment_index = environment_index + 1
 				end
 				closure_scope[name] = mapped
@@ -2059,7 +2126,7 @@ local function translate_function_body(ctx, node, depth, native_signature)
 				initial = declaration.ptr_name
 				initializers[#initializers + 1] = initial
 				local mapped = copy_declaration_info(declaration)
-				local access = "std::get<" .. environment_index .. ">(" .. environment_name .. "->values)"
+				local access = capture_access(environment_index)
 				mapped.cpp_name = access
 				mapped.ptr_name = access
 				closure_scope[name] = mapped
@@ -2067,13 +2134,17 @@ local function translate_function_body(ctx, node, depth, native_signature)
 			else
 				initializers[#initializers + 1] = initial
 				local mapped = copy_declaration_info(declaration)
-				local access = "std::get<" .. environment_index .. ">(" .. environment_name .. "->values)"
+				local access = capture_access(environment_index)
 				mapped.cpp_name = access
 				closure_scope[name] = mapped
 				environment_index = environment_index + 1
 			end
 		end
-		if #initializers > 0 then
+		if #initializers > 0 and stack_capture then
+			ctx:add_statement("auto " .. environment_name .. " = std::make_tuple(" ..
+				table.concat(initializers, ", ") .. ");\n")
+			environment_owner_name = nil
+		elseif #initializers > 0 then
 			ctx:add_statement("auto " .. environment_owner_name .. " = make_lua_closure_environment(" ..
 				table.concat(initializers, ", ") .. ");\n" ..
 				"auto* " .. environment_name .. " = " .. environment_owner_name .. ".get();\n")
@@ -2142,6 +2213,7 @@ local function translate_function_body(ctx, node, depth, native_signature)
 	local saved_return_stmt = ctx.current_return_stmt
 	local saved_specialized_mode = ctx.specialized_return_mode
 	local saved_specialized_return_type = ctx.specialized_return_type
+	local saved_packed_return = ctx.packed_return
 	local saved_async_mode = ctx.async_mode
 	
 	local saved_uses_ret_buf = ctx.uses_ret_buf
@@ -2156,6 +2228,7 @@ local function translate_function_body(ctx, node, depth, native_signature)
 	ctx.uses_ret_buf = false
 	ctx.async_mode = is_resumable
 	ctx.specialized_return_mode = false
+	ctx.packed_return = nil
 	ctx.current_return_stmt = is_resumable and "co_return out_result;" or "return;"
 	local body_code = translate_node(ctx, body_node, depth + 1, { no_braces = true })
 	local body_stmts = ctx:capture_end()
@@ -2173,7 +2246,9 @@ local function translate_function_body(ctx, node, depth, native_signature)
 	local has_terminal_return = combined_body:match("return[^;]*;%s*$")
 	
 	local capture_values = {}
-	if environment_name then capture_values[#capture_values + 1] = environment_name end
+	if environment_name then
+		capture_values[#capture_values + 1] = (stack_capture and "&" or "") .. environment_name
+	end
 	for _, name in ipairs(direct_capture_names) do capture_values[#capture_values + 1] = name end
 	local capture_clause = "[" .. table.concat(capture_values, ", ") .. "]"
 	local lambda_signature
@@ -2257,6 +2332,7 @@ local function translate_function_body(ctx, node, depth, native_signature)
 		
 		ctx.uses_ret_buf = false
 		ctx.specialized_return_mode = true
+		ctx.packed_return = packed_return
 		ctx.specialized_return_type = native_signature and native_signature.return_type or "LuaValue"
 		ctx.current_return_stmt = "return LuaValue();"
 		
@@ -2267,11 +2343,12 @@ local function translate_function_body(ctx, node, depth, native_signature)
 		local spec_buffer_decl = ctx.uses_ret_buf and ("    LuaRetBufGuard _ret_buf_guard; LuaValueVector& _func_ret_buf = _ret_buf_guard.buf;\n") or ""
 		
 		local terminal_return = ""
-		if not spec_combined:match("return%s+[^;]+;%s*$") then
+		if not packed_return and not spec_combined:match("return%s+[^;]+;%s*$") then
 			terminal_return = "\n    return LuaValue(std::monostate{});\n"
 		end
 		
-		local spec_return_type = native_signature and native_signature.return_type or "LuaValue"
+		local spec_return_type = packed_return and ("std::array<LuaValue, " .. packed_return .. ">") or
+			(native_signature and native_signature.return_type or "LuaValue")
 		spec_lambda = capture_clause .. "(" .. spec_params_list .. ") mutable -> " .. spec_return_type .. " {\n" ..
 					spec_buffer_decl .. spec_params_extraction ..
 					spec_combined .. 
@@ -2281,6 +2358,7 @@ local function translate_function_body(ctx, node, depth, native_signature)
 	ctx.uses_ret_buf = saved_uses_ret_buf
 	ctx.specialized_return_mode = saved_specialized_mode
 	ctx.specialized_return_type = saved_specialized_return_type
+	ctx.packed_return = saved_packed_return
 	ctx.async_mode = saved_async_mode
 	ctx.frame_root_names = saved_frame_root_names
 	ctx.collect_frame_roots = saved_collect_frame_roots
@@ -2307,6 +2385,42 @@ register_handler("function_expression", function(ctx, node, depth)
 	end
 end)
 
+function TranslatorContext:emit_direct_local_function(node, depth, name, native_signature, stack_capture)
+	local ctx = self
+	local packed_return
+	local body = node[5][2][5] or empty_table
+	if #body == 1 and body[1][1] == "return_statement" and body[1][5] and body[1][5][1] then
+		local values = body[1][5][1][5] or empty_table
+		local count = #values
+		if count >= 2 and count <= 4 and not is_multiret(values[count]) and
+			not is_table_unpack_call(values[count]) then
+			packed_return = count
+			native_signature = nil
+		end
+	end
+	local var_lambda, spec_lambda, arity, environment_name, sync_lambda =
+		translate_function_body(ctx, node, depth, native_signature, stack_capture, packed_return)
+	local cpp_name = sanitize_cpp_identifier(name)
+	if stack_capture then cpp_name = cpp_name .. "_local_" .. ctx:get_unique_id() end
+	local spec_name = cpp_name .. "_spec_" .. ctx:get_unique_id()
+	local declaration = {
+		is_direct_callable = true,
+		has_specialized = spec_lambda ~= nil,
+		packed_return = packed_return,
+		specialized_name = spec_name,
+		native_signature = native_signature,
+		arity = arity,
+		environment_owner = environment_name,
+	}
+	ctx:declare_variable(name, declaration)
+	declaration.cpp_name = cpp_name
+	local result = ctx:flush_statements() .. "auto " .. cpp_name .. " = " .. (sync_lambda or var_lambda) .. ";\n"
+	if spec_lambda then
+		result = result .. "auto " .. spec_name .. " = " .. spec_lambda .. ";\n"
+	end
+	return result
+end
+
 register_handler("function_declaration", function(ctx, node, depth)
 	local ptr_name = nil
 	local func_name = node[3]
@@ -2318,40 +2432,20 @@ register_handler("function_declaration", function(ctx, node, depth)
 	local is_non_escaping = is_local and func_name and not ctx.async_mode and
 		not node:meta().requires_async_callable and
 		ctx.non_escaping_functions and ctx.non_escaping_functions[func_name]
+	if is_non_escaping then
+		local native_signature = ctx.function_signatures and ctx.function_signatures[func_name]
+		return ctx:emit_direct_local_function(node, depth, func_name, native_signature)
+	end
 
-	-- Non-escaping path: skip shared_ptr pre-declaration
-	if is_local and func_name and not is_non_escaping then
+	-- Materialized locals need a cell for references to themselves.
+	if is_local and func_name then
 		ptr_name = func_name .. "_ptr_" .. ctx:get_unique_id()
 		local sanitized_var_name = sanitize_cpp_identifier(func_name)
 		ctx:declare_variable(sanitized_var_name, { is_ptr = true, ptr_name = ptr_name })
 		ctx:add_statement("auto " .. ptr_name .. " = make_lua_intrusive<LuaRecursiveCallCell>();\n")
 	end
 	
-	local native_signature = is_non_escaping and ctx.function_signatures and ctx.function_signatures[func_name] or nil
-	local var_lambda, spec_lambda, arity, environment_name, sync_lambda = translate_function_body(ctx, node, depth, native_signature)
-	
-	-- Non-escaping local functions: emit direct auto lambdas
-	if is_non_escaping then
-		local var_name = sanitize_cpp_identifier(func_name)
-		local spec_name = var_name .. "_spec_" .. ctx:get_unique_id()
-		local decl_info = {
-			is_direct_callable = true,
-			has_specialized = (spec_lambda ~= nil),
-			specialized_name = spec_name,
-			native_signature = native_signature,
-			arity = arity,
-			environment_owner = environment_name,
-		}
-		ctx:declare_variable(func_name, decl_info)
-		
-		local prev_stmts = ctx:flush_statements()
-		local direct_lambda = node:meta().resumable and sync_lambda or var_lambda
-		local result = prev_stmts .. "auto " .. var_name .. " = " .. direct_lambda .. ";\n"
-		if spec_lambda then
-			result = result .. "auto " .. spec_name .. " = " .. spec_lambda .. ";\n"
-		end
-		return result
-	end
+	local var_lambda, spec_lambda, arity, environment_name, sync_lambda = translate_function_body(ctx, node, depth)
 	
 	local callable_expr
 	if node:meta().resumable then
@@ -2519,7 +2613,14 @@ register_handler("return_statement", function(ctx, node, depth)
 	local cpp_code = ctx:flush_statements()
 	
 	if expr_list_node and #(expr_list_node[5] or empty_table) > 0 then
-		if ctx.specialized_return_mode then
+		if ctx.packed_return then
+			local values = {}
+			for i, expr in ipairs(expr_list_node[5]) do
+				values[i] = translate_node(ctx, expr, depth + 1)
+				cpp_code = cpp_code .. ctx:flush_statements()
+			end
+			return cpp_code .. "return {" .. table.concat(values, ", ") .. "};\n"
+		elseif ctx.specialized_return_mode then
 			local expr_node = expr_list_node[5][1]
 			local val, tp = translate_typed_node(ctx, expr_node, depth + 1)
 			local return_type = ctx.specialized_return_type or "LuaValue"

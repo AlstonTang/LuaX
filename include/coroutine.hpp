@@ -82,6 +82,27 @@ inline bool is_coroutine_yield(const LuaValue& callable) {
 	return callable.raw_data() == LuaValue(LUA_C_FUNC(coroutine_yield)).raw_data();
 }
 
+LuaValue coroutine_status_value(const LuaValue& thread);
+
+inline LuaValue lua_coroutine_status(const LuaValue& callable, const LuaValue& thread) {
+	if (callable.raw_data() == LuaValue(LUA_C_FUNC(coroutine_status)).raw_data()) [[likely]]
+		return coroutine_status_value(thread);
+	return lua_call1(callable, thread);
+}
+
+inline void lua_coroutine_resume(const LuaValue& callable, LuaValueVector& out,
+	const LuaValue& thread, const LuaValue& value) {
+	if (callable.raw_data() == LuaValue(LUA_C_FUNC(coroutine_resume)).raw_data() &&
+		(thread.raw_data() & TAG_MASK) == TAG_CORO) [[likely]] {
+		const LuaValue target = thread;
+		const LuaValue argument = value;
+		out.clear();
+		target.get<LuaCoroutine*>()->resume(&argument, 1, out);
+		return;
+	}
+	call_lua_value(callable, out, thread, value);
+}
+
 // Generated calls use this awaiter after resolving the actual builtin.
 struct LuaYieldAwaiter {
 	LuaValue* args;

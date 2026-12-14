@@ -39,6 +39,31 @@ local function yield_dispatch_cases()
 end
 yield_dispatch_cases()
 
+local function status_dispatch_cases()
+    local builtin = coroutine.status
+    local co = coroutine.create(function() coroutine.yield() end)
+    local function status() return coroutine.status(co) end
+    print("CASE", "builtin-status", status())
+    coroutine.status = function(thread) return thread == co and "override" end
+    print("CASE", "overridden-status", status())
+    coroutine.status = builtin
+    coroutine.resume(co)
+    coroutine.resume(co)
+    print("CASE", "restored-status", status())
+end
+status_dispatch_cases()
+
+local function resume_dispatch_cases()
+    local builtin = coroutine.resume
+    local co = coroutine.create(function(value) return value + 1 end)
+    local function resume(value) return coroutine.resume(co, value) end
+    coroutine.resume = function(thread, value) return thread == co, value + 2 end
+    print("CASE", "overridden-resume-call", resume(17))
+    coroutine.resume = builtin
+    print("CASE", "restored-resume-call", resume(17))
+end
+resume_dispatch_cases()
+
 local function aliased_yield_cases()
     local yield_alias = coroutine.yield
     local co = coroutine.create(function() return yield_alias("aliased") end)

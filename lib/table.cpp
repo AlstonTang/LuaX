@@ -141,7 +141,7 @@ void table_concat(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 		if (k > i) result += sep;
 		append_to_string(val, result);
 	}
-	out.assign({result});
+	out.assign_inline({LuaValue(std::move(result))});
 }
 
 // table.insert([list,] [pos,] value)

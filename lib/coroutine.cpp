@@ -261,15 +261,16 @@ void LuaCoroutine::resume(
 	try {
 		status = Status::RUNNING;
 		CurrentCoroutineScope scope(this);
+		const LuaSmallResults* yielded;
 		if (!started) {
 			started = true;
 			root_task = func->start(call_context, resume_args, n_resume_args);
-			if (!root_task.done()) root_task.resume();
+			yielded = root_task.resume_yielded();
 		} else {
-			root_task.resume(resume_args, n_resume_args);
+			yielded = root_task.resume_yielded(resume_args, n_resume_args);
 		}
 
-		if (const auto* yielded = root_task.yielded_values()) {
+		if (yielded) {
 			if (yielded->size() == 1) {
 				out.assign_inline({LuaValue(true), (*yielded)[0]});
 			} else {
@@ -342,24 +343,17 @@ void coroutine_yield(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 	LuaCoroutine::yield(args, n_args, out);
 }
 
+LuaValue coroutine_status_value(const LuaValue& thread) {
+	enum StatusIndex { Running, Dead, Suspended, Invalid };
+	static const LuaValue names[] = {"running", "dead", "suspended", "invalid"};
+	if ((thread.raw_data() & TAG_MASK) != TAG_CORO) return names[Invalid];
+	const auto* co = thread.get<LuaCoroutine*>();
+	if (co == current_coroutine) return names[Running];
+	return names[co->status == LuaCoroutine::Status::DEAD ? Dead : Suspended];
+}
+
 void coroutine_status(const LuaValue* args, size_t n_args, LuaValueVector& out) {
-	static const LuaValue running("running");
-	static const LuaValue dead("dead");
-	static const LuaValue suspended("suspended");
-	static const LuaValue invalid("invalid");
-	if (n_args > 0) {
-		switch (args[0].index()) {
-		case INDEX_COROUTINE: {
-				auto co = args[0].get<LuaCoroutine*>();
-				out.push_back(co == current_coroutine ? running :
-					(co->status == LuaCoroutine::Status::DEAD ? dead : suspended));
-				return;
-			}
-			default:
-				break;
-		}
-	}
-	out.push_back(invalid);
+	out.push_back(coroutine_status_value(n_args > 0 ? args[0] : LuaValue()));
 }
 
 void coroutine_running(const LuaValue*, size_t, LuaValueVector& out) {

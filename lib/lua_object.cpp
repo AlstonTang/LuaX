@@ -403,8 +403,10 @@ LuaValue::LuaValue(LuaObject* obj) : data(TAG_OBJECT | (reinterpret_cast<uint64_
 LuaValue::LuaValue(LuaCallable* func) : data(TAG_FUNCTION | (reinterpret_cast<uint64_t>(func) & PAYLOAD_MASK)) { retain(); }
 LuaValue::LuaValue(LuaCoroutine* coro) : data(TAG_CORO | (reinterpret_cast<uint64_t>(coro) & PAYLOAD_MASK)) { retain(); }
 
-LuaValue::LuaValue(const std::string& s) {
-    auto* ls = new LuaString(s);
+LuaValue::LuaValue(const std::string& s) : LuaValue(std::string(s)) {}
+
+LuaValue::LuaValue(std::string&& s) {
+    auto* ls = new LuaString(std::in_place, std::move(s));
     data = TAG_STRING | (reinterpret_cast<uint64_t>(ls) & PAYLOAD_MASK);
     ls->retain();
 }
@@ -551,7 +553,7 @@ LuaObject* LuaObject::create(
 	std::initializer_list<PropPair> props,
 	std::initializer_list<LuaValue> arr,
 	LuaObject* mt) {
-	auto* obj = new LuaObject();
+	auto obj = std::make_unique<LuaObject>();
 	if (props.size() > SMALL_TABLE_THRESHOLD) {
 		obj->properties = std::make_unique<PropMap>();
 		for (const auto& p : props) (*obj->properties)[intern_key(p.first)] = p.second;
@@ -560,8 +562,8 @@ LuaObject* LuaObject::create(
 		for (const auto& p : props) obj->small_props.push_back({intern_key(p.first), p.second});
 	}
 	obj->array_part.assign(arr.begin(), arr.end());
-	obj->set_metatable(mt);
-	return obj;
+	if (mt) obj->set_metatable(mt);
+	return obj.release();
 }
 
 LuaValue LuaObject::get(std::string_view key) {
@@ -625,6 +627,14 @@ const LuaValue* LuaMemberCache::own_slot_slow(LuaObject* base) {
 }
 
 LuaValue LuaMemberCache::get_slow(LuaObject* base) {
+	// A cached __index function uses the metatable's own property slot.
+	// Validate the slot before invoking it and retain the handler during the call.
+	if (base && base == object && value && !value_owner &&
+		base->layout_version == object_version && base->metatable == metatable &&
+		metatable->semantic_version == metatable_version) {
+		const LuaValue handler = *value;
+		return lua_call2(handler, LuaValue(base), key);
+	}
 	object = nullptr;
 	value = nullptr;
 	value_owner = nullptr;
@@ -634,8 +644,16 @@ LuaValue LuaMemberCache::get_slow(LuaObject* base) {
 	if (const auto* slot = cache_own_slot(base, own)) return *slot;
 	if (own || !base->metatable) return LuaValue();
 	const LuaValue index = base->get_metamethod(LuaObject::Metamethod::Index);
-	if (index.index() == INDEX_FUNCTION || index.index() == INDEX_CFUNCTION)
+	if (index.index() == INDEX_FUNCTION || index.index() == INDEX_CFUNCTION) {
+		if (auto* slot = base->metatable->find_prop("__index")) {
+			object = base;
+			value = slot;
+			object_version = base->layout_version;
+			metatable = base->metatable;
+			metatable_version = metatable->semantic_version;
+		}
 		return lua_call2(index, LuaValue(base), key);
+	}
 	if (index.index() != INDEX_OBJECT) return LuaValue();
 
 	auto* target = index.get<LuaObject*>();
@@ -1497,7 +1515,7 @@ LuaValue lua_concat(const LuaValue& a, const LuaValue& b) {
 	res.reserve(64); // Reasonable default
 	append_to_string(a, res);
 	append_to_string(b, res);
-	return res;
+	return LuaValue(std::move(res));
 }
 
 LuaValue lua_concat(LuaValue&& a, const LuaValue& b) {
@@ -1547,7 +1565,7 @@ LuaValue lua_concat_multiple(const LuaValue* args, size_t n_args) {
 		for (size_t i = 0; i < n_args; i++) {
 			append_to_string(args[i], res);
 		}
-		return res;
+		return LuaValue(std::move(res));
 	}
 	
 	LuaValue cur = args[n_args - 1];
@@ -1988,6 +2006,11 @@ void LuaTask::resume(const LuaValue* args, size_t n_args) {
 	promise.yielded_values.clear();
 	promise.has_yielded = false;
 	leaf.resume();
+}
+
+const LuaSmallResults* LuaTask::resume_yielded(const LuaValue* args, size_t n_args) {
+	resume(args, n_args);
+	return yielded_values();
 }
 
 void LuaTask::run_synchronously() {

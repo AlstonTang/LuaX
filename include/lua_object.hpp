@@ -6,6 +6,7 @@
 #include <utility>
 #include <vector>
 #include <memory>
+#include <optional>
 #include <functional>
 #include <stdexcept>
 #include "lua_value.hpp"
@@ -36,6 +37,7 @@ struct LuaRetBufGuard {
 struct LuaString : public LuaRefCounted {
     std::string str;
     LuaString(std::string_view s) : str(s) {}
+    LuaString(std::in_place_t, std::string&& s) : str(std::move(s)) {}
 
     void* operator new(std::size_t size) {
 		luax_gc_allocation_checkpoint(size);
@@ -86,6 +88,7 @@ public:
 	LuaSmallResults take_results();
 	void rethrow_if_failed() const;
 	void resume(const LuaValue* args = nullptr, size_t n_args = 0);
+	[[nodiscard]] const LuaSmallResults* resume_yielded(const LuaValue* args = nullptr, size_t n_args = 0);
 	void run_synchronously();
 	void trace(TraceVisitor visitor, void* context) const;
 	void clear() noexcept { reset(); }
@@ -728,12 +731,50 @@ public:
 	void gc_trace(LuaGCVisitor visitor, void* context) const override;
 	void gc_clear() override;
 	
-	// Hybrid storage: small vector for few properties, map for many.
+	// Hybrid storage: one inline property, a small vector, or a hash map.
 	struct PropPair {
 		LuaValue first;
 		LuaValue second;
 	};
-	std::vector<PropPair, PoolAllocator<PropPair>> small_props;
+	class SmallProperties {
+	public:
+		std::size_t size() const noexcept { return first_ ? 1 : overflow_.size(); }
+		PropPair* data() noexcept { return first_ ? &*first_ : overflow_.data(); }
+		const PropPair* data() const noexcept { return first_ ? &*first_ : overflow_.data(); }
+		PropPair* begin() noexcept { return data(); }
+		const PropPair* begin() const noexcept { return data(); }
+		PropPair* end() noexcept { return data() + size(); }
+		const PropPair* end() const noexcept { return data() + size(); }
+		PropPair& operator[](std::size_t index) noexcept { return data()[index]; }
+		const PropPair& operator[](std::size_t index) const noexcept { return data()[index]; }
+
+		void reserve(std::size_t count) {
+			if (count <= 1) return;
+			overflow_.reserve(count);
+			if (first_) {
+				overflow_.push_back(std::move(*first_));
+				first_.reset();
+			}
+		}
+		void push_back(PropPair value) {
+			if (first_) reserve(2);
+			if (overflow_.capacity() != 0) overflow_.push_back(std::move(value));
+			else first_.emplace(std::move(value));
+		}
+		void erase(const PropPair* position) {
+			if (first_) first_.reset();
+			else overflow_.erase(overflow_.begin() + (position - overflow_.data()));
+		}
+		void clear() noexcept {
+			first_.reset();
+			overflow_.clear();
+		}
+
+	private:
+		std::vector<PropPair, PoolAllocator<PropPair>> overflow_;
+		std::optional<PropPair> first_;
+	};
+	SmallProperties small_props;
 	using PropMap = LuaFlatMap;
 	std::unique_ptr<PropMap> properties;
 	
@@ -883,9 +924,8 @@ public:
 };
 
 // Monomorphic cache used by generated literal member-access sites. The slow
-// path retains all Lua metatable semantics; only an existing own-property slot
-// or a safe one-hop table-backed __index slot is cached. Structural and relevant
-// metatable changes invalidate it; ordinary value overwrites preserve the slot.
+// path retains Lua metatable semantics. Own slots, one-hop inherited slots and
+// function-backed __index lookups are guarded by table and metatable versions.
 inline LuaObject* get_object(const LuaValue& value);
 LuaValue lua_get_member(const LuaValue& base, const LuaValue& key);
 LuaTask lua_get_member_async(
@@ -951,7 +991,7 @@ struct LuaMemberCache {
 		if (base && base == object && value &&
 			base->layout_version == object_version &&
 			(value_owner == base ||
-				(base->metatable == metatable &&
+				(value_owner && base->metatable == metatable &&
 				 metatable->semantic_version == metatable_version &&
 				 value_owner->layout_version == value_owner_version))) [[likely]] {
 			return *value;
@@ -977,10 +1017,14 @@ struct LuaAccessCache {
 		if (initialized && base == object && value && base &&
 			base->layout_version == object_version && LuaValueEq{}(key, lookup_key)) [[likely]]
 			return *value;
+		if (const auto* slot = array_slot(base, lookup_key); slot && !slot->is_nil())
+			return *slot;
 		return get_slow(base, lookup_key);
 	}
 	LUAX_FORCE_INLINE LuaValue get(const LuaValue& base, const LuaValue& lookup_key) {
-		if (base.index() == INDEX_OBJECT) return get(base.get<LuaObject*>(), lookup_key);
+		const auto raw = base.raw_data();
+		if ((raw & TAG_MASK) == TAG_OBJECT) [[likely]]
+			return get(reinterpret_cast<LuaObject*>(raw & PAYLOAD_MASK), lookup_key);
 		return lua_get_member(base, lookup_key);
 	}
 	void set_slow(LuaObject* base, const LuaValue& lookup_key, const LuaValue& new_value);
@@ -991,10 +1035,24 @@ struct LuaAccessCache {
 			base->note_value_mutation();
 			return;
 		}
+		if (auto* slot = array_slot(base, lookup_key); slot && !slot->is_nil() && !new_value.is_nil()) {
+			*slot = new_value;
+			base->note_value_mutation();
+			return;
+		}
 		set_slow(base, lookup_key, new_value);
 	}
 	LUAX_FORCE_INLINE void set(const LuaValue& base, const LuaValue& lookup_key, const LuaValue& new_value) {
 		set(get_object(base), lookup_key, new_value);
+	}
+
+private:
+	static LuaValue* array_slot(LuaObject* base, const LuaValue& lookup_key) {
+		if (!base || (lookup_key.raw_data() & TAG_MASK) != TAG_INTEGER) return nullptr;
+		const auto index = lookup_key.get<long long>();
+		if (index < 1 || static_cast<std::size_t>(index) > base->array_part.size()) return nullptr;
+		// Resolve array addresses afresh because table library operations can move them.
+		return &base->array_part[static_cast<std::size_t>(index - 1)];
 	}
 };
 
@@ -1733,9 +1791,11 @@ inline LuaValue as_view(const LuaValue& v) {
 extern LuaObject* _G;
 
 inline double to_double(const LuaValue& v) {
-	size_t idx = v.index();
-	if (idx == INDEX_DOUBLE || idx == INDEX_INTEGER) return v.get<double>();
-	if (idx == INDEX_STRING) {
+	const auto raw = v.raw_data();
+	if (raw < NAN_MASK) [[likely]] return v.get<double>();
+	const auto tag = raw & TAG_MASK;
+	if (tag == TAG_INTEGER) return static_cast<double>(v.get<long long>());
+	if (tag == TAG_STRING) {
 		char* end;
 		std::string s(v.get<std::string_view>());
 		double res = std::strtod(s.c_str(), &end);
@@ -1810,11 +1870,11 @@ LUAX_FORCE_INLINE LuaValue operator+(const LuaValue& a, const LuaValue& b) {
 inline LuaValue operator+(const LuaValue& a, double b) { return to_double(a) + b; }
 inline LuaValue operator+(double a, const LuaValue& b) { return a + to_double(b); }
 inline LuaValue operator+(const LuaValue& a, long long b) {
-	if (a.index() == INDEX_INTEGER) [[likely]] return a.get<long long>() + b;
+	if ((a.raw_data() & TAG_MASK) == TAG_INTEGER) return lua_int_add(a.get<long long>(), b);
 	return to_double(a) + static_cast<double>(b);
 }
 inline LuaValue operator+(long long a, const LuaValue& b) {
-	if (b.index() == INDEX_INTEGER) [[likely]] return a + b.get<long long>();
+	if ((b.raw_data() & TAG_MASK) == TAG_INTEGER) return lua_int_add(a, b.get<long long>());
 	return static_cast<double>(a) + to_double(b);
 }
 inline LuaValue operator+(const LuaValue& a, int b) { return a + static_cast<long long>(b); }
@@ -2024,6 +2084,11 @@ inline LuaValue get_return_value(LuaValueVector& results, size_t index) {
 	} else {
 		return LuaValue();
 	}
+}
+
+template <std::size_t Count>
+inline LuaValue get_return_value(std::array<LuaValue, Count>& results, std::size_t index) {
+	return index < Count ? std::move(results[index]) : LuaValue();
 }
 
 inline LuaValue get_return_value(LuaValueVector&& results, size_t index) {
