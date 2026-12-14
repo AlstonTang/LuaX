@@ -10,6 +10,35 @@ local function direct_yield_cases()
 end
 direct_yield_cases()
 
+local function yield_dispatch_cases()
+    local builtin = coroutine.yield
+    local co = coroutine.create(function()
+        local a, b, c, d, e, f = coroutine.yield(1, nil, 3, 4, 5, 6)
+        return a, b, c, d, e, f
+    end)
+    print("CASE", "wide-yield", coroutine.resume(co))
+    print("CASE", "wide-resume", coroutine.resume(co, 7, 8, nil, 10, 11, 12))
+
+    coroutine.yield = function(value) return builtin("override", value) end
+    co = coroutine.create(function() return coroutine.yield(13) end)
+    print("CASE", "overridden-yield", coroutine.resume(co))
+    print("CASE", "overridden-resume", coroutine.resume(co, 14))
+
+    coroutine.yield = builtin
+    local api = coroutine
+    local coroutine = setmetatable({create = api.create, resume = api.resume}, {__index = function(_, key)
+        if key == "yield" then
+            builtin("lookup")
+            return builtin
+        end
+    end})
+    co = coroutine.create(function() return coroutine.yield(15) end)
+    print("CASE", "yield-lookup", coroutine.resume(co))
+    print("CASE", "yield-after-lookup", coroutine.resume(co))
+    print("CASE", "resume-after-lookup", coroutine.resume(co, 16))
+end
+yield_dispatch_cases()
+
 local function aliased_yield_cases()
     local yield_alias = coroutine.yield
     local co = coroutine.create(function() return yield_alias("aliased") end)

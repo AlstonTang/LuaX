@@ -90,6 +90,7 @@ class LuaRefCounted {
     void release_slow(std::uint32_t remaining) const;
     friend void luax_gc_register(LuaRefCounted*);
     friend void luax_gc_unregister(LuaRefCounted*) noexcept;
+    friend struct LuaGCState;
 public:
     LuaRefCounted() = default;
     // Each copy starts with an independent reference count and registry position.

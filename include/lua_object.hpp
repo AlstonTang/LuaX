@@ -180,7 +180,7 @@ private:
 
 class LuaTaskAwaiter {
 public:
-	explicit LuaTaskAwaiter(LuaTask task) : task_(std::move(task)) {}
+	explicit LuaTaskAwaiter(LuaTask&& task) noexcept : task_(std::move(task)) {}
 	bool await_ready() const noexcept { return !task_.yield_request_ && task_.done(); }
 	std::coroutine_handle<> await_suspend(LuaTask::handle_type parent) noexcept;
 	LuaSmallResults await_resume();
@@ -913,6 +913,19 @@ struct LuaMemberCache {
 	uint64_t metatable_version{0};
 
 	explicit LuaMemberCache(std::string_view name) : key(name) {}
+	const LuaValue* own_slot_slow(LuaObject* base);
+	LUAX_FORCE_INLINE const LuaValue* own_slot(LuaObject* base) {
+		if (base && base == object && value_owner == base && value &&
+			base->layout_version == object_version && !value->is_nil()) [[likely]]
+			return value;
+		return own_slot_slow(base);
+	}
+	LUAX_FORCE_INLINE const LuaValue* own_slot(const LuaValue& base) {
+		const auto raw = base.raw_data();
+		if ((raw & TAG_MASK) == TAG_OBJECT) [[likely]]
+			return own_slot(reinterpret_cast<LuaObject*>(raw & PAYLOAD_MASK));
+		return nullptr;
+	}
 	LuaValue get_slow(LuaObject* base);
 	LuaValue get_non_table(const LuaValue& base);
 	LUAX_FORCE_INLINE LuaValue get(const LuaValue& base) {
@@ -945,6 +958,9 @@ struct LuaMemberCache {
 		}
 		return get_slow(base);
 	}
+
+private:
+	const LuaValue* cache_own_slot(LuaObject* base, LuaValue* slot);
 };
 
 // Monomorphic cache for generated t[k] sites. It caches only an existing own

@@ -78,6 +78,28 @@ void coroutine_status(const LuaValue* args, size_t n_args, LuaValueVector& out);
 void coroutine_running(const LuaValue* args, size_t n_args, LuaValueVector& out);
 void coroutine_wrap(const LuaValue* args, size_t n_args, LuaValueVector& out);
 
+inline bool is_coroutine_yield(const LuaValue& callable) {
+	return callable.raw_data() == LuaValue(LUA_C_FUNC(coroutine_yield)).raw_data();
+}
+
+// Generated calls use this awaiter after resolving the actual builtin.
+struct LuaYieldAwaiter {
+	LuaValue* args;
+	size_t count;
+	LuaSmallResults& out;
+	LuaTask::promise_type* promise{};
+
+	bool await_ready() const noexcept { return false; }
+	void await_suspend(LuaTask::handle_type handle) {
+		promise = &handle.promise();
+		auto& values = promise->yielded_values;
+		if (count == 0) values.clear();
+		else values.assign(std::make_move_iterator(args), std::make_move_iterator(args + count));
+		promise->has_yielded = true;
+	}
+	void await_resume() noexcept { out = std::move(promise->resume_values); }
+};
+
 LuaObject* create_coroutine_library();
 
 #endif

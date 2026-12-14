@@ -326,6 +326,21 @@ function TranslatorContext:get_member_access_cache(name)
 	return "_mc[" .. (index - 1) .. "]"
 end
 
+function TranslatorContext:async_member_lookup(base, name)
+	local result = "async_member_" .. self:get_unique_id()
+	local receiver = result .. "_base"
+	local cache = self:get_member_access_cache(name)
+	self:add_statement("LuaValue " .. result .. ";\n{\n")
+	self:add_statement("auto " .. receiver .. " = " .. base .. ";\n")
+	self:add_statement(self:frame_snapshot_code())
+	self:add_statement("if (const auto* slot = " .. cache .. ".own_slot(" .. receiver .. ")) {\n")
+	self:add_statement(result .. " = *slot;\n} else {\n")
+	self:add_statement(self:use_ret_buf() .. " = co_await lua_get_member_async(_call_context, " ..
+		"std::move(" .. receiver .. "), " .. self:get_string_expr(name) .. ");\n")
+	self:add_statement(result .. " = get_return_value(" .. self:use_ret_buf() .. ", 0);\n}\n}\n")
+	return result
+end
+
 function TranslatorContext:get_dynamic_access_cache()
 	local index = #self.dynamic_access_caches + 1
 	self.dynamic_access_caches[index] = true
@@ -868,14 +883,8 @@ register_handler("member_expression", function(ctx, node, depth)
 	
 	local base_code, base_type = translate_typed_node(ctx, base_node, depth + 1)
 	local member_name = member_node[3]
-	local member_expr = ctx:get_string_expr(member_name)
 	if ctx.async_mode and node:meta().resumable_access then
-		local temp = "member_res_" .. ctx:get_unique_id()
-		ctx:add_statement(ctx:frame_snapshot_code())
-		ctx:add_statement(ctx:use_ret_buf() .. " = co_await lua_get_member_async(_call_context, " ..
-			base_code .. ", " .. member_expr .. ");\n")
-		ctx:add_statement("LuaValue " .. temp .. " = get_return_value(" .. ctx:use_ret_buf() .. ", 0);\n")
-		return temp, "LuaValue"
+		return ctx:async_member_lookup(base_code, member_name), "LuaValue"
 	end
 	if base_type == "LuaObject*" then
 		local slots = base_node[1] == "identifier" and ctx.table_field_slots and ctx.table_field_slots[base_node[3]]
@@ -1324,13 +1333,7 @@ register_handler("call_expression", function(ctx, node, depth, opts)
 	else
 		if ctx.async_mode and node:meta().resumable_call and func_node[1] == "member_expression" then
 			local call_base = translate_node(ctx, func_node[5][1], depth + 1)
-			local call_key = ctx:get_string_expr(func_node[5][2][3])
-			local lookup_temp = "async_lookup_" .. ctx:get_unique_id()
-			ctx:add_statement(ctx:frame_snapshot_code())
-			ctx:add_statement(ctx:use_ret_buf() .. " = co_await lua_get_member_async(_call_context, " ..
-				call_base .. ", " .. call_key .. ");\n")
-			ctx:add_statement("LuaValue " .. lookup_temp .. " = get_return_value(" .. ctx:use_ret_buf() .. ", 0);\n")
-			translated_func_access = lookup_temp
+			translated_func_access = ctx:async_member_lookup(call_base, func_node[5][2][3])
 		else
 			translated_func_access = translate_node(ctx, func_node, depth + 1)
 		end
@@ -1342,22 +1345,32 @@ register_handler("call_expression", function(ctx, node, depth, opts)
 	if ctx.async_mode and node:meta().resumable_call then
 		local callable_temp = "async_callable_" .. ctx:get_unique_id()
 		ctx:add_statement("LuaValue " .. callable_temp .. " = " .. translated_func_access .. ";\n")
-		ctx:add_statement(ctx:frame_snapshot_code())
-		ctx:add_statement("_frame_snapshot.push_back(" .. callable_temp .. ");\n")
+		local yield_candidate = func_node[1] == "member_expression" and
+			func_node[5][1][1] == "identifier" and func_node[5][1][3] == "coroutine" and
+			func_node[5][2][3] == "yield"
+		local args_pointer, args_count = "nullptr", "0"
 		if is_vector then
-			ctx:add_statement("for (const auto& _root : " .. args_code .. ") _frame_snapshot.push_back(_root);\n")
-			ctx:add_statement(ctx:use_ret_buf() .. " = co_await lua_call_async(_call_context, " ..
-				callable_temp .. ", " .. args_code .. ".data(), " .. args_code .. ".size());\n")
-		elseif args_code == "" then
-			ctx:add_statement(ctx:use_ret_buf() .. " = co_await lua_call_async(_call_context, " ..
-				callable_temp .. ", nullptr, 0);\n")
-		else
-			local args_arr = "async_args_" .. ctx:get_unique_id()
-			ctx:add_statement("const LuaValue " .. args_arr .. "[] = {" .. args_code .. "};\n")
-			ctx:add_statement("for (const auto& _root : " .. args_arr .. ") _frame_snapshot.push_back(_root);\n")
-			ctx:add_statement(ctx:use_ret_buf() .. " = co_await lua_call_async(_call_context, " ..
-				callable_temp .. ", " .. args_arr .. ", " .. num_args .. ");\n")
+			args_pointer, args_count = args_code .. ".data()", args_code .. ".size()"
+		elseif num_args > 0 then
+			args_pointer, args_count = "async_args_" .. ctx:get_unique_id(), tostring(num_args)
+			ctx:add_statement((yield_candidate and "" or "const ") ..
+				"LuaValue " .. args_pointer .. "[] = {" .. args_code .. "};\n")
 		end
+		ctx:add_statement(ctx:frame_snapshot_code())
+		if yield_candidate then
+			ctx.required_runtime_headers["coroutine"] = true
+			ctx:add_statement("if (_call_context.continuation_aware && is_coroutine_yield(" .. callable_temp .. ")) {\n")
+			ctx:add_statement("co_await LuaYieldAwaiter{" .. args_pointer .. ", " .. args_count .. ", " ..
+				ctx:use_ret_buf() .. "};\n} else {\n")
+		end
+		ctx:add_statement("_frame_snapshot.push_back(" .. callable_temp .. ");\n")
+		if args_pointer ~= "nullptr" then
+			ctx:add_statement("for (size_t i = 0; i < " .. args_count .. "; ++i) " ..
+				"_frame_snapshot.push_back(" .. args_pointer .. "[i]);\n")
+		end
+		ctx:add_statement(ctx:use_ret_buf() .. " = co_await lua_call_async(_call_context, " ..
+			callable_temp .. ", " .. args_pointer .. ", " .. args_count .. ");\n")
+		if yield_candidate then ctx:add_statement("}\n") end
 		if opts.discard then return "" end
 		if opts.multiret then return ctx:use_ret_buf() end
 		local temp_var = "call_res_" .. ctx:get_unique_id()
@@ -1602,16 +1615,9 @@ register_handler("method_call_expression", function(ctx, node, depth, opts)
 	local base_temp = "_mb" .. ctx:get_unique_id()
 	ctx:add_statement("auto " .. base_temp .. " = " .. base_code .. ";\n")
 	base_code = base_temp
-	local method_cache = ctx:get_member_access_cache(method_name)
-	local method_lookup = method_cache .. ".get(" .. base_code .. ")"
-	
 	local args_code, is_vector, num_args = build_args_code(ctx, node, 3, depth, base_code)
 	if ctx.async_mode and node:meta().resumable_call then
-		local callable_temp = "async_method_" .. ctx:get_unique_id()
-		ctx:add_statement(ctx:frame_snapshot_code())
-		ctx:add_statement(ctx:use_ret_buf() .. " = co_await lua_get_member_async(_call_context, " ..
-			base_code .. ", " .. ctx:get_string_expr(method_name) .. ");\n")
-		ctx:add_statement("LuaValue " .. callable_temp .. " = get_return_value(" .. ctx:use_ret_buf() .. ", 0);\n")
+		local callable_temp = ctx:async_member_lookup(base_code, method_name)
 		ctx:add_statement(ctx:frame_snapshot_code())
 		ctx:add_statement("_frame_snapshot.push_back(" .. callable_temp .. ");\n")
 		if is_vector then
@@ -1634,6 +1640,9 @@ register_handler("method_call_expression", function(ctx, node, depth, opts)
 		ctx:add_statement("LuaValue " .. temp_var .. " = get_return_value(" .. ctx:use_ret_buf() .. ", 0);\n")
 		return temp_var
 	end
+
+	local method_cache = ctx:get_member_access_cache(method_name)
+	local method_lookup = method_cache .. ".get(" .. base_code .. ")"
 	
 	if not opts.multiret and not is_vector and num_args <= 3 then
 		local call_expr

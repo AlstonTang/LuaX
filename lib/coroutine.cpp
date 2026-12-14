@@ -270,10 +270,14 @@ void LuaCoroutine::resume(
 		}
 
 		if (const auto* yielded = root_task.yielded_values()) {
-			out.clear();
-			out.reserve(yielded->size() + 1);
-			out.push_back(LuaValue(true));
-			for (const auto& value : *yielded) out.push_back(value);
+			if (yielded->size() == 1) {
+				out.assign_inline({LuaValue(true), (*yielded)[0]});
+			} else {
+				out.clear();
+				out.reserve(yielded->size() + 1);
+				out.push_back(LuaValue(true));
+				for (const auto& value : *yielded) out.push_back(value);
+			}
 			status = Status::SUSPENDED;
 			return;
 		}
@@ -339,20 +343,23 @@ void coroutine_yield(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 }
 
 void coroutine_status(const LuaValue* args, size_t n_args, LuaValueVector& out) {
+	static const LuaValue running("running");
+	static const LuaValue dead("dead");
+	static const LuaValue suspended("suspended");
+	static const LuaValue invalid("invalid");
 	if (n_args > 0) {
 		switch (args[0].index()) {
 		case INDEX_COROUTINE: {
 				auto co = args[0].get<LuaCoroutine*>();
-				const char* s = co == current_coroutine ? "running" :
-					(co->status == LuaCoroutine::Status::DEAD ? "dead" : "suspended");
-				out.push_back(LuaValue(std::string_view(s)));
+				out.push_back(co == current_coroutine ? running :
+					(co->status == LuaCoroutine::Status::DEAD ? dead : suspended));
 				return;
 			}
 			default:
 				break;
 		}
 	}
-	out.push_back(LuaValue(std::string_view("invalid")));
+	out.push_back(invalid);
 }
 
 void coroutine_running(const LuaValue*, size_t, LuaValueVector& out) {

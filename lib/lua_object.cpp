@@ -36,17 +36,50 @@ void LuaRefCounted::release_slow(std::uint32_t remaining) const {
 	}
 }
 
-namespace {
-
 struct LuaGCState {
+	struct Entry {
+		LuaRefCounted* object;
+		std::uint32_t candidate_index{LuaRefCounted::GC_UNREGISTERED};
+	};
+
 	std::mutex mutex;
 	// Each object stores its index so removal can swap in the last entry.
-	std::vector<LuaRefCounted*> objects;
-	std::unordered_set<LuaRefCounted*> candidates;
+	std::vector<Entry> objects;
+	std::vector<LuaRefCounted*> candidates;
 	std::size_t allocated_bytes{0};
 	bool running{true};
 	bool collecting{false};
+
+	void buffer(LuaRefCounted* object) {
+		if (object->gc_is_buffered()) return;
+		const auto index = candidates.size();
+		candidates.push_back(object);
+		objects[object->gc_registry_index_].candidate_index = static_cast<std::uint32_t>(index);
+		object->gc_set_buffered(true);
+	}
+
+	void unbuffer(LuaRefCounted* object) noexcept {
+		auto& entry = objects[object->gc_registry_index_];
+		const auto index = entry.candidate_index;
+		if (index == LuaRefCounted::GC_UNREGISTERED) return;
+		auto* last = candidates.back();
+		candidates[index] = last;
+		objects[last->gc_registry_index_].candidate_index = index;
+		candidates.pop_back();
+		entry.candidate_index = LuaRefCounted::GC_UNREGISTERED;
+		object->gc_set_buffered(false);
+	}
+
+	void clear_candidates() noexcept {
+		for (auto* object : candidates) {
+			objects[object->gc_registry_index_].candidate_index = LuaRefCounted::GC_UNREGISTERED;
+			object->gc_set_buffered(false);
+		}
+		candidates.clear();
+	}
 };
+
+namespace {
 
 LuaGCState& gc_state() {
 	static LuaGCState state;
@@ -127,7 +160,7 @@ void luax_gc_register(LuaRefCounted* object) {
 	if (object->gc_is_registered()) return;
 	const auto index = state.objects.size();
 	if (index >= LuaRefCounted::GC_UNREGISTERED) throw std::length_error("LuaX object registry is full");
-	state.objects.push_back(object);
+	state.objects.push_back({object});
 	object->gc_registry_index_ = static_cast<std::uint32_t>(index);
 	object->gc_set_buffered(false);
 }
@@ -137,10 +170,10 @@ void luax_gc_unregister(LuaRefCounted* object) noexcept {
 	try {
 		auto& state = gc_state();
 		std::lock_guard<std::mutex> lock(state.mutex);
-		if (object->gc_is_buffered()) state.candidates.erase(object);
-		auto* last = state.objects.back();
+		if (object->gc_is_buffered()) state.unbuffer(object);
+		const auto last = state.objects.back();
 		state.objects[object->gc_registry_index_] = last;
-		last->gc_registry_index_ = object->gc_registry_index_;
+		last.object->gc_registry_index_ = object->gc_registry_index_;
 		state.objects.pop_back();
 		object->gc_registry_index_ = LuaRefCounted::GC_UNREGISTERED;
 		object->gc_set_buffered(true);
@@ -156,8 +189,7 @@ void luax_gc_buffer(LuaRefCounted* object) noexcept {
 		auto& state = gc_state();
 		std::lock_guard<std::mutex> lock(state.mutex);
 		if (!state.collecting && state.running && object->gc_is_registered()) {
-			state.candidates.insert(object);
-			object->gc_set_buffered(true);
+			state.buffer(object);
 		}
 	} catch (...) {
 		// Candidate buffering is opportunistic; immediate reference-counted
@@ -196,10 +228,10 @@ std::size_t luax_gc_collect() {
 	{
 		std::lock_guard<std::mutex> lock(state.mutex);
 		if (state.collecting) return 0;
+		nodes.reserve(state.objects.size());
+		for (const auto& entry : state.objects) nodes.push_back(entry.object);
 		state.collecting = true;
-		nodes = state.objects;
-		for (auto* candidate : state.candidates) candidate->gc_set_buffered(false);
-		state.candidates.clear();
+		state.clear_candidates();
 	}
 
 	std::size_t collected = 0;
@@ -224,13 +256,10 @@ std::size_t luax_gc_step(std::size_t budget) {
 	{
 		std::lock_guard<std::mutex> lock(state.mutex);
 		if (!state.running || state.collecting || state.candidates.empty()) return 0;
+		const auto count = std::min(budget, state.candidates.size());
+		seeds.assign(state.candidates.begin(), state.candidates.begin() + count);
 		state.collecting = true;
-		for (auto iterator = state.candidates.begin();
-			iterator != state.candidates.end() && seeds.size() < budget;) {
-			(*iterator)->gc_set_buffered(false);
-			seeds.push_back(*iterator);
-			iterator = state.candidates.erase(iterator);
-		}
+		for (auto* seed : seeds) state.unbuffer(seed);
 	}
 
 	std::vector<LuaRefCounted*> nodes;
@@ -582,6 +611,19 @@ void LuaObject::invalidate_metamethods() {
 	metamethod_cache.reset();
 }
 
+const LuaValue* LuaMemberCache::cache_own_slot(LuaObject* base, LuaValue* slot) {
+	if (!slot || slot->is_nil()) return nullptr;
+	object = base;
+	value = slot;
+	value_owner = base;
+	object_version = base->layout_version;
+	return slot;
+}
+
+const LuaValue* LuaMemberCache::own_slot_slow(LuaObject* base) {
+	return base ? cache_own_slot(base, base->find_prop(key)) : nullptr;
+}
+
 LuaValue LuaMemberCache::get_slow(LuaObject* base) {
 	object = nullptr;
 	value = nullptr;
@@ -589,16 +631,7 @@ LuaValue LuaMemberCache::get_slow(LuaObject* base) {
 	if (!base) return LuaValue();
 
 	LuaValue* own = base->find_prop(key);
-	if (own && !own->is_nil()) {
-		object = base;
-		value = own;
-		value_owner = base;
-		value_owner_version = base->layout_version;
-		object_version = base->layout_version;
-		metatable = base->metatable;
-		metatable_version = metatable ? metatable->semantic_version : 0;
-		return *own;
-	}
+	if (const auto* slot = cache_own_slot(base, own)) return *slot;
 	if (own || !base->metatable) return LuaValue();
 	const LuaValue index = base->get_metamethod(LuaObject::Metamethod::Index);
 	if (index.index() == INDEX_FUNCTION || index.index() == INDEX_CFUNCTION)
@@ -628,16 +661,7 @@ void LuaMemberCache::set_slow(LuaObject* base, const LuaValue& new_value) {
 	value_owner = nullptr;
 	if (!base) return;
 	base->set_item(key, new_value);
-	LuaValue* own = base->find_prop(key);
-	if (own && !own->is_nil()) {
-		object = base;
-		value = own;
-		value_owner = base;
-		value_owner_version = base->layout_version;
-		object_version = base->layout_version;
-		metatable = base->metatable;
-		metatable_version = metatable ? metatable->semantic_version : 0;
-	}
+	(void)cache_own_slot(base, base->find_prop(key));
 }
 
 LuaValue LuaAccessCache::get_slow(LuaObject* base, const LuaValue& lookup_key) {
@@ -1958,10 +1982,11 @@ void LuaTask::resume(const LuaValue* args, size_t n_args) {
 	auto leaf = active_leaf();
 	if (!leaf || leaf.done()) return;
 	auto& promise = leaf.promise();
-	promise.has_yielded = false;
+	if (n_args == 0) promise.resume_values.clear();
+	else if (n_args == 1) promise.resume_values.assign_inline({args[0]});
+	else promise.resume_values.assign(args, args + n_args);
 	promise.yielded_values.clear();
-	if (n_args > 0) promise.resume_values.assign(args, args + n_args);
-	else promise.resume_values.clear();
+	promise.has_yielded = false;
 	leaf.resume();
 }
 
@@ -2062,8 +2087,7 @@ LuaTask lua_call_async(
 			return lua_call_async(context, handler, call_args.data(), call_args.size());
 		}
 	}
-	if (callable.index() == INDEX_CFUNCTION &&
-		callable.get<LuaCFunction>().ptr == LUA_C_FUNC(coroutine_yield).ptr) {
+	if (is_coroutine_yield(callable)) {
 		if (!context.continuation_aware) {
 			return LuaTask(std::make_exception_ptr(
 				std::runtime_error("attempt to yield from outside a coroutine")));

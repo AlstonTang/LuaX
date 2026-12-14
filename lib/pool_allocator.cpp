@@ -7,7 +7,6 @@
 #include <atomic>
 #include <cstdint>
 #include <mutex>
-#include <thread>
 #include <vector>
 
 #if defined(__linux__)
@@ -32,9 +31,10 @@ struct Page;
 
 struct alignas(std::max_align_t) AllocationHeader {
 	std::uint64_t magic{ALLOCATION_MAGIC};
-	Page* page{nullptr};
-	void* allocation_base{nullptr};
-	std::size_t requested_size{0};
+	union {
+		Page* page{nullptr};
+		void* allocation_base;
+	};
 	std::size_t allocation_alignment{LuaObjectPool::ALIGNMENT};
 	std::uint16_t stats_index{0};
 	std::uint8_t flags{0};
@@ -65,13 +65,14 @@ struct Bucket {
 
 struct Manager {
 	std::array<Bucket, LuaObjectPool::BUCKET_COUNT> buckets;
-	std::thread::id owner_thread;
-	std::mutex owner_mutex;
+	std::atomic_flag owner_claimed{};
 	std::mutex remote_mutex;
 	std::vector<void*> remote_frees;
 	std::atomic<bool> has_remote{false};
 	std::atomic<bool> shutdown{false};
 };
+
+thread_local bool pool_owner = false;
 
 Manager& manager() {
 	// Process-lifetime storage lets late global destructors safely return
@@ -80,11 +81,11 @@ Manager& manager() {
 	return *state;
 }
 
-void claim_owner(Manager& state) {
-	if (LUA_POOL_LIKELY(state.owner_thread != std::thread::id{})) return;
-	std::lock_guard<std::mutex> lock(state.owner_mutex);
-	if (state.owner_thread == std::thread::id{})
-		state.owner_thread = std::this_thread::get_id();
+bool owns_pool(Manager& state) noexcept {
+	if (LUA_POOL_LIKELY(pool_owner)) return true;
+	if (!state.owner_claimed.test(std::memory_order_relaxed))
+		pool_owner = !state.owner_claimed.test_and_set(std::memory_order_relaxed);
+	return pool_owner;
 }
 
 std::size_t bucket_index(std::size_t size) noexcept {
@@ -125,7 +126,6 @@ void* allocate_fallback(
 	auto* header = header_from_payload(payload);
 	*header = AllocationHeader{};
 	header->allocation_base = base;
-	header->requested_size = size;
 	header->allocation_alignment = effective_alignment;
 	header->stats_index = static_cast<std::uint16_t>(stats_index);
 	header->flags = FLAG_FALLBACK;
@@ -245,10 +245,7 @@ void* LuaObjectPool::allocate(
 	std::size_t size, std::size_t alignment) {
 	if (size == 0) size = 1;
 	auto& state = manager();
-	claim_owner(state);
-
-	const bool foreign =
-		std::this_thread::get_id() != state.owner_thread;
+	const bool foreign = !owns_pool(state);
 	if (LUA_POOL_UNLIKELY(
 		state.shutdown.load(std::memory_order_acquire) ||
 		foreign || alignment > ALIGNMENT ||
@@ -269,8 +266,6 @@ void* LuaObjectPool::allocate(
 	FreeNode* node = bucket.free;
 	bucket.free = node->next;
 	auto* header = header_from_payload(node);
-	header->requested_size = size;
-	header->flags = FLAG_SLAB;
 	if (header->page->live++ == 0) --bucket.empty_pages;
 	luax_alloc_stats::record_size_allocate(index, size);
 	return node;
@@ -301,8 +296,7 @@ void LuaObjectPool::deallocate(
 	}
 
 	auto& state = manager();
-	if (LUA_POOL_UNLIKELY(
-		std::this_thread::get_id() != state.owner_thread)) {
+	if (LUA_POOL_UNLIKELY(!pool_owner)) {
 		try {
 			std::lock_guard<std::mutex> lock(state.remote_mutex);
 			state.remote_frees.push_back(pointer);
@@ -316,8 +310,8 @@ void LuaObjectPool::deallocate(
 }
 
 void LuaObjectPool::cleanup() noexcept {
+	if (!pool_owner) return;
 	auto& state = manager();
-	if (state.owner_thread != std::this_thread::get_id()) return;
 	drain_remote_frees(state);
 	for (std::size_t index = 0; index < BUCKET_COUNT; ++index) {
 		auto& bucket = state.buckets[index];
@@ -333,7 +327,7 @@ void LuaObjectPool::cleanup() noexcept {
 
 void LuaObjectPool::shutdown() noexcept {
 	auto& state = manager();
-	if (state.owner_thread == std::this_thread::get_id()) cleanup();
+	if (pool_owner) cleanup();
 	state.shutdown.store(true, std::memory_order_release);
 }
 
