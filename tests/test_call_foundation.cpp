@@ -99,9 +99,20 @@ std::size_t thread_count() {
 	return count;
 }
 
+void verify_nested_return_buffers(long long depth) {
+	LuaRetBufGuard guard;
+	assert(guard.buf.empty());
+	guard.buf.assign(depth % 2 == 0 ? 1 : 5, LuaValue(depth));
+	if (depth != 0) verify_nested_return_buffers(depth - 1);
+	assert(guard.buf.front().get<long long>() == depth);
+}
+
 } // namespace
 
 int main() {
+	verify_nested_return_buffers(24);
+	verify_nested_return_buffers(24);
+
 	auto allocation_count = [] {
 		std::uint64_t total = 0;
 		for (auto& counter : luax_alloc_stats::state().size_classes) {

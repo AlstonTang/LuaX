@@ -19,10 +19,20 @@ int main() {
 	const auto pages_before = LuaObjectPool::page_count();
 	std::vector<void*> blocks;
 	blocks.reserve(360);
-	for (int index = 0; index < 360; ++index)
-		blocks.push_back(LuaObjectPool::allocate(900));
+	for (std::size_t index = 0; index < 360; ++index) {
+		void* block = LuaObjectPool::allocate(900);
+		*static_cast<std::size_t*>(block) = index;
+		blocks.push_back(block);
+	}
 	assert(LuaObjectPool::page_count() >= pages_before + 4);
-	for (void* block : blocks) LuaObjectPool::deallocate(block, 900);
+	// Make every page available, then reclaim pages out of list order.
+	for (std::size_t index = 0; index < blocks.size(); index += 2)
+		LuaObjectPool::deallocate(blocks[index], 900);
+	LuaObjectPool::cleanup();
+	for (std::size_t index = 1; index < blocks.size(); index += 2) {
+		assert(*static_cast<std::size_t*>(blocks[index]) == index);
+		LuaObjectPool::deallocate(blocks[index], 900);
+	}
 	assert(LuaObjectPool::page_count() <= pages_before + 2);
 
 	void* oversized = LuaObjectPool::allocate(4096);

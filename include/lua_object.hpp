@@ -803,28 +803,13 @@ public:
 	LuaValue get(std::string_view key);
 	LuaValue get(const std::string& key) { return get(std::string_view(key)); }
 	LuaValue get(const char* key) { return get(std::string_view(key)); }
-	// Overload for LuaValue key (extracts string from variant)
-	inline LuaValue get(const LuaValue& key) {
-		auto idx = key.index();
-		if (idx == INDEX_STRING) {
-			return get(std::string_view(key.get<std::string_view>()));
-		}
-		return get_item(key);
-	}
+	LuaValue get(const LuaValue& key) { return get_item(key); }
 
 	void set(std::string_view key, const LuaValue& value);
 	void set(const std::string& key, const LuaValue& value) { set(std::string_view(key), value); }
 	void set(const char* key, const LuaValue& value) { set(std::string_view(key), value); }
 	void set(const char* key, LuaCFunction value) { set(std::string_view(key), LuaValue(value)); }
-	// Overload for LuaValue key (extracts string from variant)
-	inline void set(const LuaValue& key, const LuaValue& value) {
-		auto idx = key.index();
-		if (idx == INDEX_STRING) {
-			set(std::string_view(key.get<std::string_view>()), value);
-		} else {
-			set_item(key, value);
-		}
-	}
+	void set(const LuaValue& key, const LuaValue& value) { set_item(key, value); }
 	inline LuaValue get_item(const LuaValue& key);
 	inline LuaValue get_item(std::string_view key);
 	inline LuaValue get_item(long long key);
@@ -1608,6 +1593,18 @@ inline LuaValue lua_string_byte_at(const LuaValue& str, const LuaValue& pos) {
 	return lua_string_byte_at(str, i);
 }
 
+// Keep the owned-string comparison out of generated callers. This leaves the
+// hot loops around repeated literal tests small enough for native inlining.
+#if defined(__GNUC__) || defined(__clang__)
+[[gnu::noinline]]
+#endif
+inline bool lua_equals_interned_string(const LuaValue& value, const LuaValue& literal) {
+	const auto raw = value.raw_data();
+	if ((raw & TAG_MASK) != TAG_STRING) return false;
+	if (raw & 1ULL) return raw == literal.raw_data();
+	return value.get<std::string_view>() == literal.get<std::string_view>();
+}
+
 // Optimized String View Overloads
 inline bool lua_equals(const LuaValue& a, std::string_view b) {
 	if (a.index() == INDEX_STRING) return a.get<std::string_view>() == b;
@@ -2146,52 +2143,14 @@ template <> inline LuaCFunction LuaValue::get<LuaCFunction>() const {
 }
 
 inline bool lua_equals(const LuaValue& a, const LuaValue& b) {
-	uint64_t ra = a.raw_data();
-	uint64_t rb = b.raw_data();
-	if (ra == rb) return true;
-
-	size_t lidx = a.index();
-	size_t ridx = b.index();
-
-	if (lidx != ridx) {
-		// Handle cross-type number equality (1 == 1.0)
-		if (lidx == INDEX_DOUBLE && ridx == INDEX_INTEGER)
-			return a.get<double>() == static_cast<double>(b.get<long long>());
-		if (lidx == INDEX_INTEGER && ridx == INDEX_DOUBLE)
-			return static_cast<double>(a.get<long long>()) == b.get<double>();
-		
-		if (lidx == INDEX_STRING && ridx == INDEX_STRING) {
-			std::string_view sa = a.get<std::string_view>();
-			std::string_view sb = b.get<std::string_view>();
-			return sa == sb;
-		}
-		return false;
+	if (LuaValueEq{}(a, b)) return true;
+	if ((a.raw_data() & TAG_MASK) == TAG_OBJECT && (b.raw_data() & TAG_MASK) == TAG_OBJECT) {
+		const LuaValue& left_eq = a.get<LuaObject*>()->get_metamethod(LuaObject::Metamethod::Eq);
+		if (!left_eq.is_nil()) return is_lua_truthy(lua_call2(left_eq, a, b));
+		const LuaValue& right_eq = b.get<LuaObject*>()->get_metamethod(LuaObject::Metamethod::Eq);
+		if (!right_eq.is_nil()) return is_lua_truthy(lua_call2(right_eq, a, b));
 	}
-
-	// Same types
-	switch (lidx) {
-		case INDEX_NIL:     return true;
-		case INDEX_BOOLEAN: return a.get<bool>() == b.get<bool>();
-		case INDEX_DOUBLE:  return a.get<double>() == b.get<double>();
-		case INDEX_INTEGER: return a.get<long long>() == b.get<long long>();
-		case INDEX_STRING: {
-			uint64_t a_ptr = a.raw_data() & PAYLOAD_MASK;
-			uint64_t b_ptr = b.raw_data() & PAYLOAD_MASK;
-			if (a_ptr == b_ptr) return true;
-			return a.get<std::string_view>() == b.get<std::string_view>();
-		}
-		case INDEX_OBJECT: {
-			auto* left = a.get<LuaObject*>();
-			auto* right = b.get<LuaObject*>();
-			const LuaValue& left_eq = left->get_metamethod(LuaObject::Metamethod::Eq);
-			if (!left_eq.is_nil()) return is_lua_truthy(lua_call2(left_eq, a, b));
-			const LuaValue& right_eq = right->get_metamethod(LuaObject::Metamethod::Eq);
-			if (!right_eq.is_nil()) return is_lua_truthy(lua_call2(right_eq, a, b));
-			return false;
-		}
-		case INDEX_CFUNCTION: return a.get<LuaCFunction>().ptr == b.get<LuaCFunction>().ptr;
-		default:            return false;
-	}
+	return false;
 }
 
 inline bool LuaValue::operator==(const LuaValue& other) const {

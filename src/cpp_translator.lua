@@ -857,12 +857,22 @@ register_handler("binary_expression", function(ctx, node, depth)
 		return "lua_int_shl(" .. left .. ", " .. right .. ")", "long long"
 	elseif operator == ">>" then
 		return "lua_int_shr(" .. left .. ", " .. right .. ")", "long long"
-	elseif operator == "==" then
-		if cmp_type == "native" then return "(" .. left .. " == " .. right .. ")", "bool" end
-		return "lua_equals(" .. left .. ", " .. right .. ")", "bool"
-	elseif operator == "~=" then
-		if cmp_type == "native" then return "(" .. left .. " != " .. right .. ")", "bool" end
-		return "(!lua_equals(" .. left .. ", " .. right .. "))", "bool"
+	elseif operator == "==" or operator == "~=" then
+		if cmp_type == "native" then
+			return "(" .. left .. (operator == "==" and " == " or " != ") .. right .. ")", "bool"
+		end
+		local helper = "lua_equals"
+		if left_type == "LuaValue" and right_type == "LuaValue" then
+			if node[5][2][1] == "string" then
+				helper = "lua_equals_interned_string"
+			elseif node[5][1][1] == "string" then
+				helper = "lua_equals_interned_string"
+				left, right = right, left
+			end
+		end
+		local comparison = helper .. "(" .. left .. ", " .. right .. ")"
+		if operator == "~=" then comparison = "(!" .. comparison .. ")" end
+		return comparison, "bool"
 	elseif operator == "<" then
 		if cmp_type == "native" then return "(" .. left .. " < " .. right .. ")", "bool" end
 		return "lua_less_than(" .. left .. ", " .. right .. ")", "bool"
@@ -1226,7 +1236,7 @@ BuiltinCallHandlers["setmetatable"] = function(ctx, node, depth, opts)
 	
 	if opts.discard then return "" end
 	if opts.multiret then
-		ctx:add_statement(ctx:use_ret_buf() .. ".assign(1, " .. translated_table .. ");\n")
+		ctx:add_statement(ctx:use_ret_buf() .. ".assign_one(" .. translated_table .. ");\n")
 		return ctx:use_ret_buf()
 	else
 		return translated_table
@@ -1339,7 +1349,7 @@ register_handler("call_expression", function(ctx, node, depth, opts)
 				if opts.discard then
 					return inline_func .. "(" .. arg_code .. ")"
 				elseif opts.multiret then
-					ctx:add_statement(ctx:use_ret_buf() .. ".assign(1, LuaValue(lua_to_bool(" .. inline_func .. "(" .. arg_code .. "))));\n")
+					ctx:add_statement(ctx:use_ret_buf() .. ".assign_one(LuaValue(lua_to_bool(" .. inline_func .. "(" .. arg_code .. "))));\n")
 					return ctx:use_ret_buf()
 				else
 					return inline_func .. "(" .. arg_code .. ")"
@@ -1625,7 +1635,7 @@ MethodCallHandlers["sub"] = function(ctx, node, base_node, depth, opts)
 			
 			if opts.discard then return "lua_string_char_at(" .. base_code .. ", " .. arg1_code .. ")" end
 			if opts.multiret then
-				ctx:add_statement(ctx:use_ret_buf() .. ".assign(1, lua_string_char_at(" .. base_code .. ", " .. arg1_code .. "));\n")
+				ctx:add_statement(ctx:use_ret_buf() .. ".assign_one(lua_string_char_at(" .. base_code .. ", " .. arg1_code .. "));\n")
 				return ctx:use_ret_buf()
 			else
 				return "lua_string_char_at(" .. base_code .. ", " .. arg1_code .. ")"
@@ -2173,7 +2183,7 @@ local function translate_function_body(ctx, node, depth, native_signature, stack
 	end
 	
 	if node[1] == "method_declaration" or node.is_method then
-		params_extraction = params_extraction .. "    LuaValue self; if (n_args > 0) [[likely]] self = args[0]; else LuaValue(std::monostate{});\n"
+		params_extraction = params_extraction .. "    LuaValue self = n_args > 0 ? args[0] : LuaValue();\n"
 		ctx:declare_variable("self")
 		params_root_guards = params_root_guards .. parameter_root_guard("self", "self")
 		param_index_offset = 1
@@ -2189,9 +2199,8 @@ local function translate_function_body(ctx, node, depth, native_signature, stack
 			local cpp_name = ctx:declare_variable(param_raw_name) 
 			
 			local vector_idx = i + param_index_offset - 1
-			params_extraction = params_extraction .. "    LuaValue " .. cpp_name .. 
-				"; if (n_args > " .. vector_idx .. ") [[likely]] " .. cpp_name .. 
-				" = args[" .. vector_idx .. "]; else ".. cpp_name .." = LuaValue(std::monostate{});\n"
+			params_extraction = params_extraction .. "    LuaValue " .. cpp_name ..
+				" = n_args > " .. vector_idx .. " ? args[" .. vector_idx .. "] : LuaValue();\n"
 			params_root_guards = params_root_guards .. parameter_root_guard(param_raw_name, cpp_name)
 			
 			table.insert(param_names, param_raw_name)
@@ -2642,7 +2651,7 @@ register_handler("return_statement", function(ctx, node, depth)
 				if expand_last then
 					cpp_code = cpp_code .. "out_result = std::move(" .. RET_BUF_NAME .. ");\n"
 				else
-					cpp_code = cpp_code .. "out_result.assign(1, " .. values[1] .. ");\n"
+					cpp_code = cpp_code .. "out_result.assign_one(" .. values[1] .. ");\n"
 				end
 			elseif not expand_last and num_exprs <= 4 then
 				cpp_code = cpp_code .. "out_result.assign_inline({" .. table.concat(values, ", ") .. "});\n"
@@ -3610,7 +3619,7 @@ for name, cpp_func in pairs(MathHandlers) do
 			
 			if opts.discard then return expr end
 			if opts.multiret then
-				ctx:add_statement(ctx:use_ret_buf() .. ".assign(1, " .. expr .. ");\n")
+				ctx:add_statement(ctx:use_ret_buf() .. ".assign_one(" .. expr .. ");\n")
 				return ctx:use_ret_buf()
 			else
 				return expr, "double"
@@ -3628,7 +3637,7 @@ BuiltinCallHandlers["math.random"] = function(ctx, node, depth, opts)
 		
 		if opts.discard then return expr end
 		if opts.multiret then
-			ctx:add_statement(ctx:use_ret_buf() .. ".assign(1, " .. expr .. ");\n")
+			ctx:add_statement(ctx:use_ret_buf() .. ".assign_one(" .. expr .. ");\n")
 			return ctx:use_ret_buf()
 		else
 			return expr, "double"
@@ -3649,7 +3658,7 @@ BuiltinCallHandlers["math.max"] = function(ctx, node, depth, opts)
 		
 		if opts.discard then return expr end
 		if opts.multiret then
-			ctx:add_statement(ctx:use_ret_buf() .. ".assign(1, " .. expr .. ");\n")
+			ctx:add_statement(ctx:use_ret_buf() .. ".assign_one(" .. expr .. ");\n")
 			return ctx:use_ret_buf()
 		else
 			return expr, "double"
@@ -3670,7 +3679,7 @@ BuiltinCallHandlers["math.min"] = function(ctx, node, depth, opts)
 		
 		if opts.discard then return expr end
 		if opts.multiret then
-			ctx:add_statement(ctx:use_ret_buf() .. ".assign(1, " .. expr .. ");\n")
+			ctx:add_statement(ctx:use_ret_buf() .. ".assign_one(" .. expr .. ");\n")
 			return ctx:use_ret_buf()
 		else
 			return expr, "double"
@@ -3713,7 +3722,7 @@ BuiltinCallHandlers["string.len"] = function(ctx, node, depth, opts)
 		
 		if opts.discard then return expr end
 		if opts.multiret then
-			ctx:add_statement(ctx:use_ret_buf() .. ".assign(1, " .. expr .. ");\n")
+			ctx:add_statement(ctx:use_ret_buf() .. ".assign_one(" .. expr .. ");\n")
 			return ctx:use_ret_buf()
 		else
 			return expr
@@ -3731,7 +3740,7 @@ BuiltinCallHandlers["string.char"] = function(ctx, node, depth, opts)
 		
 		if opts.discard then return expr end
 		if opts.multiret then
-			ctx:add_statement(ctx:use_ret_buf() .. ".assign(1, " .. expr .. ");\n")
+			ctx:add_statement(ctx:use_ret_buf() .. ".assign_one(" .. expr .. ");\n")
 			return ctx:use_ret_buf()
 		else
 			return expr
@@ -3749,7 +3758,7 @@ BuiltinCallHandlers["os.clock"] = function(ctx, node, depth, opts)
 	local expr = "(static_cast<double>(std::clock()) / CLOCKS_PER_SEC)"
 	if opts.discard then return expr end
 	if opts.multiret then
-		ctx:add_statement(ctx:use_ret_buf() .. ".assign(1, " .. expr .. ");\n")
+		ctx:add_statement(ctx:use_ret_buf() .. ".assign_one(" .. expr .. ");\n")
 		return ctx:use_ret_buf()
 	else
 		return expr
@@ -3763,7 +3772,7 @@ BuiltinCallHandlers["os.time"] = function(ctx, node, depth, opts)
 		local expr = "static_cast<long long>(std::time(nullptr))"
 		if opts.discard then return expr end
 		if opts.multiret then
-			ctx:add_statement(ctx:use_ret_buf() .. ".assign(1, " .. expr .. ");\n")
+			ctx:add_statement(ctx:use_ret_buf() .. ".assign_one(" .. expr .. ");\n")
 			return ctx:use_ret_buf()
 		else
 			return expr
@@ -3860,9 +3869,9 @@ function CppTranslator:translate_recursive(ast_root, file_name, for_header, curr
 			
 			if not explicit_return_found then
 				if module_identifier ~= "" then
-					load_function_body = load_function_body .. "    out_result.assign(1, " .. sanitize_cpp_identifier(module_identifier) .. ");\n"
+					load_function_body = load_function_body .. "    out_result.assign_one(" .. sanitize_cpp_identifier(module_identifier) .. ");\n"
 				else
-					load_function_body = load_function_body .. "    out_result.assign(1, LuaObject::create());\n"
+					load_function_body = load_function_body .. "    out_result.assign_one(LuaObject::create());\n"
 				end
 				load_function_body = load_function_body .. "    return out_result;\n"
 			end

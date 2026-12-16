@@ -39,5 +39,9 @@ int main() {
 	LuaSmallResults constructed(2, LuaValue(6LL));
 	constructed.swap(moved);
 	assert(constructed.size() == 3 && moved.size() == 2);
+	const auto allocations_before_single = allocation_count();
+	constructed.assign(1, constructed.back());
+	assert(constructed.size() == 1 && constructed.front().get<long long>() == 9);
+	assert(allocation_count() == allocations_before_single);
 	return 0;
 }

@@ -226,3 +226,26 @@ local function wrap_cases()
     print("CASE", "wrap-return", wrapped())
 end
 wrap_cases()
+
+local function table_key_cases()
+    local equal_meta = {__eq = function() return true end}
+    local first = setmetatable({}, equal_meta)
+    local second = setmetatable({}, equal_meta)
+    local values = {}
+    values[first] = 11
+    values[second] = 22
+    values[false] = 33
+    values[0] = 44
+    values[""] = 55
+    for index = 1, 24 do values["key-" .. index] = index end
+    local key = string.format("key-%d", 19)
+    values[key] = values["key-19"] + 1
+    print("CASE", "raw-table-keys", first == second, values[first], values[second], values[false], values[0])
+    print("CASE", "string-table-keys", key == "key-19", values[key], values["key-19"], values[""])
+
+    local nan = math.sqrt(-1)
+    local numbers = {nan, -0.0, 0}
+    print("CASE", "number-equality", type(numbers[1]), numbers[1] == numbers[1], numbers[2] == numbers[3],
+        rawequal(numbers[2], numbers[3]), rawequal(first, second))
+end
+table_key_cases()

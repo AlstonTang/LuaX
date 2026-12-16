@@ -68,6 +68,7 @@ enum LuaTypeIndex {
 // NaN Boxing Constants
 // scheme: [0, 0xFFF8) -> doubles, [0xFFF8, 0xFFFF] -> tagged values
 constexpr uint64_t NAN_MASK = 0xFFF8000000000000ULL;
+constexpr uint64_t DOUBLE_NAN = 0x7FF8000000000000ULL;
 constexpr uint64_t TAG_MASK = 0xFFFF000000000000ULL;
 constexpr uint64_t PAYLOAD_MASK = 0x0000FFFFFFFFFFFFULL;
 
@@ -144,7 +145,7 @@ public:
     LuaValue(bool b) : data(TAG_BOOLEAN | (b ? 1 : 0)) {}
     LuaValue(double d) {
         std::memcpy(&data, &d, sizeof(double));
-        if ((data & NAN_MASK) == NAN_MASK) data = NAN_MASK; // Normalize NaNs
+        if ((data & NAN_MASK) == NAN_MASK) data = DOUBLE_NAN;
     }
     LuaValue(long long i) {
         if (i >= -(1LL << 47) && i < (1LL << 47)) {
@@ -152,7 +153,6 @@ public:
         } else {
             double d = static_cast<double>(i);
             std::memcpy(&data, &d, sizeof(double));
-            if ((data & NAN_MASK) == NAN_MASK) data = NAN_MASK;
         }
     }
     
@@ -230,7 +230,7 @@ struct LuaValueHash {
 
 struct LuaValueEq {
     using is_transparent = void;
-    bool operator()(const LuaValue& lhs, const LuaValue& rhs) const { return lhs == rhs; }
+    bool operator()(const LuaValue& lhs, const LuaValue& rhs) const;
     bool operator()(const LuaValue& lhs, std::string_view rhs) const;
     bool operator()(std::string_view lhs, const LuaValue& rhs) const { return (*this)(rhs, lhs); }
 };
@@ -391,7 +391,16 @@ public:
 	}
 
 	void assign(std::initializer_list<LuaValue> values) { assign(values.begin(), values.end()); }
+	void assign_one(LuaValue value) noexcept {
+		clear();
+		new (inline_data()) LuaValue(std::move(value));
+		size_ = 1;
+	}
 	void assign(size_type count, const LuaValue& value) {
+		if (count == 1) {
+			assign_one(value);
+			return;
+		}
 		clear();
 		reserve(count);
 		for (size_type i = 0; i < count; ++i) push_back(value);
@@ -555,6 +564,30 @@ template <> inline double LuaValue::get<double>() const {
     double d;
     std::memcpy(&d, &data, sizeof(double));
     return d;
+}
+
+inline bool LuaValueEq::operator()(const LuaValue& lhs, const LuaValue& rhs) const {
+    const auto left = lhs.raw_data();
+    const auto right = rhs.raw_data();
+    if (left == right) {
+        constexpr uint64_t double_magnitude_mask = 0x7FFFFFFFFFFFFFFFULL;
+        constexpr uint64_t infinity = 0x7FF0000000000000ULL;
+        return left >= TAG_NIL || (left & double_magnitude_mask) <= infinity;
+    }
+
+    const auto left_tag = left & TAG_MASK;
+    const auto right_tag = right & TAG_MASK;
+    if (left_tag == TAG_STRING && right_tag == TAG_STRING) {
+        // Distinct interned strings have distinct contents. Owned strings
+        // still compare by content, including against an interned key.
+        return !(left & right & 1ULL) && lhs.get<std::string_view>() == rhs.get<std::string_view>();
+    }
+
+    if ((left < TAG_NIL || left_tag == TAG_INTEGER) &&
+        (right < TAG_NIL || right_tag == TAG_INTEGER)) {
+        return lhs.get<double>() == rhs.get<double>();
+    }
+    return false;
 }
 
 // Compatibility overloads for std::get

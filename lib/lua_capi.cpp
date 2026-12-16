@@ -542,18 +542,7 @@ void lua_arith(lua_State* state, int operation) {
 int lua_rawequal(lua_State* state, int first, int second) {
 	auto* left = indexed_value(state, first);
 	auto* right = indexed_value(state, second);
-	if (!left || !right) return 0;
-	if (left->index() != right->index()) {
-		const bool both_numbers =
-			(left->index() == INDEX_INTEGER || left->index() == INDEX_DOUBLE) &&
-			(right->index() == INDEX_INTEGER || right->index() == INDEX_DOUBLE);
-		return both_numbers && get_double(*left) == get_double(*right);
-	}
-	if (left->index() == INDEX_OBJECT)
-		return left->get<LuaObject*>() == right->get<LuaObject*>();
-	if (left->index() == INDEX_FUNCTION)
-		return left->get<LuaCallable*>() == right->get<LuaCallable*>();
-	return *left == *right;
+	return left && right && LuaValueEq{}(*left, *right);
 }
 
 int lua_compare(lua_State* state, int first, int second, int operation) {

@@ -8,6 +8,7 @@
 #include <limits>
 #include <charconv>
 #include <deque>
+#include <memory_resource>
 #include "coroutine.hpp" // Ensure full definition of LuaCoroutine is available
 #include <mutex>
 #include <unordered_map>
@@ -15,16 +16,13 @@
 
 void luax_capi_shutdown() noexcept;
 
-static std::atomic<uint64_t> next_layout_version_block{1};
+static constexpr uint64_t LAYOUT_VERSION_BLOCK_SIZE = 4096;
+static std::atomic<uint64_t> next_layout_version_block{LAYOUT_VERSION_BLOCK_SIZE};
 
 static uint64_t next_layout_version() noexcept {
-	constexpr uint64_t BLOCK_SIZE = 4096;
 	thread_local uint64_t next = 0;
-	thread_local uint64_t end = 0;
-	if (next == end) {
-		next = next_layout_version_block.fetch_add(BLOCK_SIZE, std::memory_order_relaxed);
-		end = next + BLOCK_SIZE;
-	}
+	if ((next & (LAYOUT_VERSION_BLOCK_SIZE - 1)) == 0) [[unlikely]]
+		next = next_layout_version_block.fetch_add(LAYOUT_VERSION_BLOCK_SIZE, std::memory_order_relaxed);
 	return next++;
 }
 
@@ -89,57 +87,67 @@ LuaGCState& gc_state() {
 std::size_t collect_nodes(const std::vector<LuaRefCounted*>& nodes) {
 	if (nodes.empty()) return 0;
 
-	std::unordered_map<LuaRefCounted*, std::size_t> indices;
+	// All lookup entries die together. Small incremental collections can use
+	// stack storage, while full collections allocate the entries in batches.
+	alignas(std::max_align_t) std::byte lookup_storage[4096];
+	std::pmr::monotonic_buffer_resource lookup_memory(lookup_storage, sizeof(lookup_storage));
+	std::pmr::unordered_map<LuaRefCounted*, std::size_t> indices(&lookup_memory);
 	indices.reserve(nodes.size());
 	for (std::size_t index = 0; index < nodes.size(); ++index) {
 		indices.emplace(nodes[index], index);
 	}
 
-	std::vector<std::vector<std::size_t>> edges(nodes.size());
-	std::vector<int> incoming(nodes.size(), 0);
-	struct TraceContext {
-		const std::unordered_map<LuaRefCounted*, std::size_t>* indices;
-		std::vector<std::vector<std::size_t>>* edges;
-		std::vector<int>* incoming;
-		std::size_t source;
+	struct NodeInfo {
+		std::size_t edge_end{0};
+		int incoming{0};
+		bool reachable{false};
 	};
+	std::vector<NodeInfo> info(nodes.size());
+	std::vector<std::size_t> edges;
+	edges.reserve(nodes.size());
+	struct TraceContext {
+		const decltype(indices)& index_by_node;
+		std::vector<std::size_t>& edges;
+		std::vector<NodeInfo>& info;
+	} context{indices, edges, info};
 	for (std::size_t source = 0; source < nodes.size(); ++source) {
-		TraceContext context{&indices, &edges, &incoming, source};
 		nodes[source]->gc_trace([](LuaRefCounted* target, void* opaque) {
 			if (!target) return;
 			auto& context = *static_cast<TraceContext*>(opaque);
-			const auto found = context.indices->find(target);
-			if (found == context.indices->end()) return;
-			context.edges->at(context.source).push_back(found->second);
-			++context.incoming->at(found->second);
+			const auto found = context.index_by_node.find(target);
+			if (found == context.index_by_node.end()) return;
+			context.edges.push_back(found->second);
+			++context.info[found->second].incoming;
 		}, &context);
+		info[source].edge_end = edges.size();
 	}
 
-	std::vector<unsigned char> reachable(nodes.size(), 0);
 	std::vector<std::size_t> work;
 	for (std::size_t index = 0; index < nodes.size(); ++index) {
 		const int references = nodes[index]->get_ref_count();
 		// A zero-count registered object is owned through a raw construction or
 		// embedding pointer. It is not a candidate until it has participated in
 		// retained container edges and later received a nonzero decrement.
-		if (references == 0 || references > incoming[index]) {
-			reachable[index] = 1;
+		if (references == 0 || references > info[index].incoming) {
+			info[index].reachable = true;
 			work.push_back(index);
 		}
 	}
 	while (!work.empty()) {
 		const auto source = work.back();
 		work.pop_back();
-		for (const auto target : edges[source]) {
-			if (reachable[target]) continue;
-			reachable[target] = 1;
+		const auto begin = source == 0 ? 0 : info[source - 1].edge_end;
+		for (auto edge = begin; edge < info[source].edge_end; ++edge) {
+			const auto target = edges[edge];
+			if (info[target].reachable) continue;
+			info[target].reachable = true;
 			work.push_back(target);
 		}
 	}
 
 	std::vector<LuaRefCounted*> white;
 	for (std::size_t index = 0; index < nodes.size(); ++index) {
-		if (!reachable[index]) white.push_back(nodes[index]);
+		if (!info[index].reachable) white.push_back(nodes[index]);
 	}
 	if (white.empty()) return 0;
 
@@ -393,6 +401,25 @@ void LuaObject::gc_clear() {
 	if (previous) previous->release();
 }
 
+namespace {
+
+// LuaValue stores a pointer to the std::string base of an interned string.
+// Keep the content hash alongside it for repeated table lookups and rehashes.
+struct InternedString : std::string {
+	InternedString(std::string_view text, std::size_t content_hash)
+		: std::string(text), hash(content_hash) {}
+	std::size_t hash;
+};
+
+struct StringLookup {
+	StringLookup(std::string_view value, std::size_t content_hash) : text(value), hash(content_hash) {}
+	StringLookup(const InternedString& value) : text(value), hash(value.hash) {}
+	std::string_view text;
+	std::size_t hash;
+};
+
+} // namespace
+
 const std::string* intern_string_ptr(std::string_view sv);
 
 // ==========================================
@@ -423,7 +450,14 @@ size_t LuaValueHash::operator()(const LuaValue& v) const {
         case INDEX_BOOLEAN: return std::hash<bool>{}(v.get<bool>());
         case INDEX_DOUBLE: 
         case INDEX_INTEGER: return std::hash<double>{}(v.get<double>());
-        case INDEX_STRING: return std::hash<std::string_view>{}(v.get<std::string_view>());
+        case INDEX_STRING: {
+            const auto raw = v.raw_data();
+            if (raw & 1ULL) {
+                const auto* text = reinterpret_cast<const std::string*>(raw & (PAYLOAD_MASK & ~1ULL));
+                return static_cast<const InternedString*>(text)->hash;
+            }
+            return (*this)(v.get<std::string_view>());
+        }
         case INDEX_OBJECT: return std::hash<void*>{}(v.get<LuaObject*>());
         case INDEX_FUNCTION: return std::hash<void*>{}(v.get<LuaCallable*>());
         case INDEX_COROUTINE: return std::hash<void*>{}(v.get<LuaCoroutine*>());
@@ -445,21 +479,18 @@ bool LuaValueEq::operator()(const LuaValue& lhs, std::string_view rhs) const {
 
 struct TransparentStringHash {
 	using is_transparent = void;
-	size_t operator()(std::string_view sv) const { return std::hash<std::string_view>{}(sv); }
-	size_t operator()(const std::string& s) const { return std::hash<std::string>{}(s); }
+	size_t operator()(StringLookup key) const noexcept { return key.hash; }
 };
 
 struct TransparentStringEq {
 	using is_transparent = void;
-	bool operator()(std::string_view lhs, std::string_view rhs) const { return lhs == rhs; }
+	bool operator()(StringLookup lhs, StringLookup rhs) const noexcept { return lhs.text == rhs.text; }
 };
 
-static std::unordered_set<std::string, TransparentStringHash, TransparentStringEq>& get_string_pool() {
-	static std::unordered_set<std::string, TransparentStringHash, TransparentStringEq> pool;
+static auto& get_string_pool() {
+	static std::unordered_set<InternedString, TransparentStringHash, TransparentStringEq> pool;
 	return pool;
 }
-
-#include <mutex>
 
 static std::mutex& get_string_pool_mutex() {
 	static std::mutex mtx;
@@ -468,7 +499,7 @@ static std::mutex& get_string_pool_mutex() {
 
 const std::string* intern_string_ptr(std::string_view sv) {
 	if (sv.empty()) {
-		static const std::string empty;
+		static const InternedString empty({}, std::hash<std::string_view>{}({}));
 		return &empty;
 	}
 	
@@ -487,11 +518,11 @@ const std::string* intern_string_ptr(std::string_view sv) {
 	{
 		std::lock_guard<std::mutex> lock(get_string_pool_mutex());
 		auto& pool = get_string_pool();
-		auto it = pool.find(sv);
+		auto it = pool.find(StringLookup(sv, h));
 		if (it != pool.end()) {
 			pooled_ptr = &(*it);
 		} else {
-			auto [inserted_it, success] = pool.insert(std::string(sv));
+			auto [inserted_it, success] = pool.emplace(sv, h);
 			pooled_ptr = &(*inserted_it);
 		}
 	}
@@ -511,6 +542,8 @@ std::string_view LuaObject::intern(std::string_view sv) {
 // ==========================================
 
 bool is_integer_key(double d, long long& out) {
+	// The upper bound is exclusive because 2^63 cannot fit in a long long.
+	if (!(d >= -0x1p63 && d < 0x1p63)) return false;
 	long long l = static_cast<long long>(d);
 	if (d == static_cast<double>(l)) {
 		out = l;
@@ -687,7 +720,7 @@ LuaValue LuaAccessCache::get_slow(LuaObject* base, const LuaValue& lookup_key) {
 	object = nullptr;
 	value = nullptr;
 	if (!base) return LuaValue();
-	LuaValue result = base->get_item(lookup_key);
+	if (const auto* slot = array_slot(base, lookup_key); slot && !slot->is_nil()) return *slot;
 	LuaValue* own = base->find_prop(lookup_key);
 	if (own && !own->is_nil()) {
 		key = lookup_key;
@@ -695,8 +728,10 @@ LuaValue LuaAccessCache::get_slow(LuaObject* base, const LuaValue& lookup_key) {
 		value = own;
 		object_version = base->layout_version;
 		initialized = true;
+		return *own;
 	}
-	return result;
+	if (!base->metatable) return LuaValue();
+	return base->get_item(lookup_key);
 }
 
 void LuaAccessCache::set_slow(LuaObject* base, const LuaValue& lookup_key, const LuaValue& new_value) {
@@ -966,11 +1001,8 @@ void LuaObject::set_item(const LuaValue& key, const LuaValue& value) {
 		}
 	}
 
-	// 2. Hash Part
-	bool key_exists = find_prop(key) != nullptr;
-
-	// 3. Metatable
-	if (!key_exists) { // Only check metatable if key doesn't exist in current object
+	// A table without a metatable can write directly to its hash part.
+	if (metatable && !find_prop(key)) {
 		auto [_, next_meta] = get_cached_metamethods();
 		if (next_meta->index() != INDEX_NIL) {
 		switch (next_meta->index()) {
@@ -997,33 +1029,7 @@ void LuaObject::set_item(const LuaValue& key, const LuaValue& value) {
 }
 
 void LuaObject::set_item(std::string_view key, const LuaValue& value) {
-	// Simplified set_item
-	bool key_exists = find_prop(key) != nullptr;
-
-	if (!key_exists) {
-		auto [_, next_meta] = get_cached_metamethods();
-		if (next_meta->index() != INDEX_NIL) {
-		switch (next_meta->index()) {
-			case INDEX_OBJECT: {
-				auto* next_obj = next_meta->get<LuaObject*>();
-				next_obj->set_item(key, value);
-				return;
-			}
-			case INDEX_FUNCTION: {
-				lua_call3_discard(*next_meta, LuaValue(this), LuaValue(key), value);
-				return;
-			}
-			case INDEX_CFUNCTION: {
-				lua_call3_discard(*next_meta, LuaValue(this), LuaValue(key), value);
-				return;
-			}
-			default:
-				break;
-		}
-		}
-	}
-
-	set_prop(key, value);
+	set_item(LuaValue(key), value);
 }
 
 void LuaObject::set_item(long long idx, const LuaValue& value) {
@@ -1115,42 +1121,13 @@ void LuaObject::set_item(long long idx, const LuaValue& value) {
 }
 
 LuaValue LuaObject::get_prop(const LuaValue& key) {
-	if (properties) {
-		auto it = properties->find(key);
-		if (it != properties->end()) return it->second;
-	} else {
-		size_t key_idx = key.index();
-		if (key_idx == INDEX_STRING) {
-			uint64_t target_raw = key.raw_data();
-			if ((target_raw & 1ULL) == 0) {
-				const std::string* pooled_ptr = intern_string_ptr(key.get<std::string_view>());
-				target_raw = TAG_STRING | (reinterpret_cast<uint64_t>(pooled_ptr) | 1ULL);
-			}
-			for (auto& p : small_props) {
-				if (p.first.raw_data() == target_raw) return p.second;
-			}
-			return LuaValue();
-		}
-		for (auto& p : small_props) {
-			if (LuaValueEq{}(p.first, key)) return p.second;
-		}
-	}
-	return LuaValue();
+	if (const auto* slot = find_prop(key)) return *slot;
+	return {};
 }
 
 LuaValue LuaObject::get_prop(std::string_view key) {
-	const std::string* pooled_ptr = intern_string_ptr(key);
-	uint64_t target_raw = TAG_STRING | (reinterpret_cast<uint64_t>(pooled_ptr) | 1ULL);
-
-	for (auto& p : small_props) {
-		if (p.first.raw_data() == target_raw) return p.second;
-	}
-
-	if (properties) {
-		auto it = properties->find(std::string_view(*pooled_ptr));
-		if (it != properties->end()) return it->second;
-	}
-	return LuaValue();
+	if (const auto* slot = find_prop(key)) return *slot;
+	return {};
 }
 
 LuaValue* LuaObject::find_prop(const LuaValue& key) {
@@ -1180,6 +1157,11 @@ LuaValue* LuaObject::find_prop(const LuaValue& key) {
 }
 
 LuaValue* LuaObject::find_prop(std::string_view key) {
+	if (properties) {
+		auto it = properties->find(key);
+		return it != properties->end() ? &it->second : nullptr;
+	}
+	if (!small_props.size()) return nullptr;
 	const std::string* pooled_ptr = intern_string_ptr(key);
 	uint64_t target_raw = TAG_STRING | (reinterpret_cast<uint64_t>(pooled_ptr) | 1ULL);
 
@@ -1187,16 +1169,14 @@ LuaValue* LuaObject::find_prop(std::string_view key) {
 		if (p.first.raw_data() == target_raw) return &p.second;
 	}
 
-	if (properties) [[unlikely]] {
-		auto it = properties->find(std::string_view(*pooled_ptr)); 
-		if (it != properties->end()) return &it->second;
-	}
 	return nullptr;
 }
 
 void LuaObject::set_prop(const LuaValue& key, const LuaValue& value) {
 	LuaValue interned_key = key;
 	size_t key_idx = key.index();
+	if (key_idx == INDEX_DOUBLE && std::isnan(key.get<double>())) [[unlikely]]
+		throw std::runtime_error("table index is NaN");
 	uint64_t target_raw = key.raw_data();
 	if (key_idx == INDEX_STRING) {
 		if ((target_raw & 1ULL) == 0) {
@@ -1246,45 +1226,7 @@ void LuaObject::set_prop(const LuaValue& key, const LuaValue& value) {
 }
 
 void LuaObject::set_prop(std::string_view key, const LuaValue& value) {
-	const std::string* pooled_ptr = intern_string_ptr(key);
-	uint64_t target_raw = TAG_STRING | (reinterpret_cast<uint64_t>(pooled_ptr) | 1ULL);
-	LuaValue key_val = LuaValue::from_raw(target_raw);
-
-	if (properties) {
-		if (value.index() == INDEX_NIL) {
-			if (properties->erase(key_val)) note_structural_mutation();
-		} else {
-			auto it = properties->find(std::string_view(*pooled_ptr));
-			if (it != properties->end()) { it->second = value; note_value_mutation(); }
-			else { properties->emplace(key_val, value); note_structural_mutation(); }
-		}
-		return;
-	}
-
-	for (auto it = small_props.begin(); it != small_props.end(); ++it) {
-		if (it->first.raw_data() == target_raw) {
-			if (value.index() == INDEX_NIL) {
-				small_props.erase(it);
-				note_structural_mutation();
-			} else {
-				it->second = value;
-				note_value_mutation();
-			}
-			return;
-		}
-	}
-
-	if (value.index() != INDEX_NIL) {
-		if (small_props.size() >= SMALL_TABLE_THRESHOLD) {
-			properties = std::make_unique<LuaObject::PropMap>();
-			for (auto& p : small_props) (*properties)[p.first] = p.second;
-			small_props.clear();
-			(*properties)[key_val] = value;
-		} else {
-			small_props.push_back({key_val, value});
-		}
-		note_structural_mutation();
-	}
+	set_prop(LuaValue(key), value);
 }
 
 void LuaObject::set_item(const LuaValue& key, const LuaValueVector& value) {
@@ -1496,14 +1438,16 @@ bool lua_greater_equals(const LuaValue& a, const LuaValue& b) { return lua_less_
 // Helper to create a non-owning view of a string to avoid copy has been inlined in header
 
 LuaValue lua_concat(const LuaValue& a, const LuaValue& b) {
-	if (a.index() == INDEX_OBJECT) {
+	const auto left_type = a.index();
+	const auto right_type = b.index();
+	if (left_type == INDEX_OBJECT) {
 		auto* obj_a = a.get<LuaObject*>();
 		const LuaValue& concat = obj_a->get_metamethod(LuaObject::Metamethod::Concat);
 		if (concat.index() != INDEX_NIL) {
 			return lua_call2(concat, a, b);
 		}
 	}
-	if (b.index() == INDEX_OBJECT) {
+	if (right_type == INDEX_OBJECT) {
 		auto* obj_b = b.get<LuaObject*>();
 		const LuaValue& concat = obj_b->get_metamethod(LuaObject::Metamethod::Concat);
 		if (concat.index() != INDEX_NIL) {
@@ -1512,9 +1456,16 @@ LuaValue lua_concat(const LuaValue& a, const LuaValue& b) {
 	}
 	
 	std::string res;
-	res.reserve(64); // Reasonable default
-	append_to_string(a, res);
-	append_to_string(b, res);
+	if (left_type == INDEX_STRING && right_type == INDEX_STRING) {
+		const auto left = a.get<std::string_view>();
+		const auto right = b.get<std::string_view>();
+		res.reserve(left.size() + right.size());
+		res.append(left);
+		res.append(right);
+	} else {
+		append_to_string(a, res);
+		append_to_string(b, res);
+	}
 	return LuaValue(std::move(res));
 }
 
@@ -1555,13 +1506,16 @@ LuaValue lua_concat(LuaValue&& a, LuaValue&& b) {
 
 LuaValue lua_concat_multiple(const LuaValue* args, size_t n_args) {
 	bool has_object = false;
+	std::size_t string_bytes = 0;
 	for (size_t i = 0; i < n_args; i++) {
-		if (args[i].index() == INDEX_OBJECT) { has_object = true; break; }
+		const auto type = args[i].index();
+		if (type == INDEX_OBJECT) { has_object = true; break; }
+		if (type == INDEX_STRING) string_bytes += args[i].get<std::string_view>().size();
 	}
 	
 	if (!has_object) {
 		std::string res;
-		res.reserve(n_args * 16);
+		res.reserve(string_bytes);
 		for (size_t i = 0; i < n_args; i++) {
 			append_to_string(args[i], res);
 		}
@@ -1676,53 +1630,7 @@ void lua_rawlen(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 }
 
 void lua_rawequal(const LuaValue* args, size_t n_args, LuaValueVector& out) {
-	if (n_args < 2) {
-		out.assign({false});
-		return;
-	}
-
-	const LuaValue& a = args[0];
-	const LuaValue& b = args[1];
-
-	// Exact type match required for rawequal
-	if (a.index() != b.index()) {
-		out.assign({false});
-		return;
-	}
-
-	switch (a.index()) {
-		case INDEX_NIL:
-			out.assign({true});
-			return;
-		case INDEX_BOOLEAN:
-			out.assign({a.get<bool>() == b.get<bool>()});
-			return;
-		case INDEX_DOUBLE:
-			out.assign({a.get<double>() == b.get<double>()});
-			return;
-		case INDEX_INTEGER:
-			out.assign({a.get<long long>() == b.get<long long>()});
-			return;
-		case INDEX_STRING:
-			out.assign({a.get<std::string_view>() == b.get<std::string_view>()});
-			return;
-		case INDEX_OBJECT:
-			out.assign({a.get<LuaObject*>() == b.get<LuaObject*>()});
-			return;
-		case INDEX_FUNCTION:
-			out.assign({a.get<LuaCallable*>() == b.get<LuaCallable*>()});
-			return;
-		case INDEX_CFUNCTION:
-			out.assign({a.get<LuaCFunction>().ptr == b.get<LuaCFunction>().ptr});
-			return;
-		case INDEX_COROUTINE:
-			out.assign({a.get<LuaCoroutine*>() == b.get<LuaCoroutine*>()});
-			return;
-		default:
-			break;
-	}
-
-	out.assign({false});
+	out.assign({n_args >= 2 && LuaValueEq{}(args[0], args[1])});
 }
 
 void lua_select(const LuaValue* args, size_t n_args, LuaValueVector& out) {
@@ -2305,22 +2213,36 @@ void lua_collectgarbage(const LuaValue* args, size_t n_args, LuaValueVector& out
 	}
 }
 
-thread_local std::deque<LuaValueVector> _func_ret_buf_stack;
-thread_local size_t _func_ret_buf_depth = 0;
+namespace {
+
+struct ReturnBuffers {
+	std::array<LuaValueVector, 8> inline_buffers;
+	std::optional<std::deque<LuaValueVector>> overflow;
+	size_t depth{0};
+};
+
+thread_local ReturnBuffers return_buffers;
+
+} // namespace
 
 LuaValueVector& luax_get_ret_buf() {
-	if (_func_ret_buf_depth >= _func_ret_buf_stack.size()) {
-		_func_ret_buf_stack.emplace_back();
+	auto& buffers = return_buffers;
+	if (buffers.depth < buffers.inline_buffers.size()) [[likely]] {
+		auto& result = buffers.inline_buffers[buffers.depth++];
+		result.clear();
+		return result;
 	}
-	auto& buf = _func_ret_buf_stack[_func_ret_buf_depth++];
-	buf.clear();
-	return buf;
+	if (!buffers.overflow) buffers.overflow.emplace();
+	const auto index = buffers.depth - buffers.inline_buffers.size();
+	if (index == buffers.overflow->size()) buffers.overflow->emplace_back();
+	auto& result = (*buffers.overflow)[index];
+	++buffers.depth;
+	result.clear();
+	return result;
 }
 
 void luax_release_ret_buf() {
-	if (_func_ret_buf_depth > 0) {
-		_func_ret_buf_depth--;
-	}
+	if (return_buffers.depth != 0) --return_buffers.depth;
 }
 
 void luax_flush_thread_pool() {

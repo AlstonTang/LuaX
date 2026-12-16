@@ -50,16 +50,20 @@ struct FreeNode {
 };
 
 struct Page {
-	Page* next{nullptr};
+	Page* next_available{nullptr};
+	Page* previous_available{nullptr};
 	void* memory{nullptr};
+	unsigned char* next_block{nullptr};
+	FreeNode* free{nullptr};
 	std::size_t live{0};
 	std::size_t capacity{0};
+	std::size_t stride{0};
 	std::uint16_t bucket_index{0};
 };
 
 struct Bucket {
-	FreeNode* free{nullptr};
-	Page* pages{nullptr};
+	Page* available{nullptr};
+	std::size_t pages{0};
 	std::size_t empty_pages{0};
 };
 
@@ -107,7 +111,7 @@ const AllocationHeader* header_from_payload(const void* pointer) noexcept {
 		static_cast<const unsigned char*>(pointer) - HEADER_BYTES);
 }
 
-std::size_t align_up(std::size_t value, std::size_t alignment) noexcept {
+constexpr std::size_t align_up(std::size_t value, std::size_t alignment) noexcept {
 	return (value + alignment - 1) & ~(alignment - 1);
 }
 
@@ -155,7 +159,20 @@ void free_page_memory(void* memory) noexcept {
 #endif
 }
 
-void refill(Manager& state, std::size_t index) {
+void add_available(Bucket& bucket, Page* page) noexcept {
+	page->previous_available = nullptr;
+	page->next_available = bucket.available;
+	if (bucket.available) bucket.available->previous_available = page;
+	bucket.available = page;
+}
+
+void remove_available(Bucket& bucket, Page* page) noexcept {
+	if (page->previous_available) page->previous_available->next_available = page->next_available;
+	else bucket.available = page->next_available;
+	if (page->next_available) page->next_available->previous_available = page->previous_available;
+}
+
+Page* refill(Bucket& bucket, std::size_t index) {
 	auto* page = new Page();
 	try {
 		page->memory = allocate_page_memory();
@@ -164,50 +181,25 @@ void refill(Manager& state, std::size_t index) {
 		throw;
 	}
 	page->bucket_index = static_cast<std::uint16_t>(index);
+	page->stride = align_up(HEADER_BYTES + LuaObjectPool::BUCKET_SIZES[index], LuaObjectPool::ALIGNMENT);
+	page->capacity = LuaObjectPool::PAGE_BYTES / page->stride;
+	page->next_block = static_cast<unsigned char*>(page->memory);
 	luax_alloc_stats::record_page_allocate(LuaObjectPool::PAGE_BYTES);
-	const std::size_t stride = align_up(
-		HEADER_BYTES + LuaObjectPool::BUCKET_SIZES[index],
-		LuaObjectPool::ALIGNMENT);
-	page->capacity = LuaObjectPool::PAGE_BYTES / stride;
-	auto& bucket = state.buckets[index];
-	page->next = bucket.pages;
-	bucket.pages = page;
+	add_available(bucket, page);
+	++bucket.pages;
 	++bucket.empty_pages;
-
-	auto* cursor = static_cast<unsigned char*>(page->memory);
-	for (std::size_t block = 0; block < page->capacity; ++block) {
-		auto* header = reinterpret_cast<AllocationHeader*>(cursor);
-		*header = AllocationHeader{};
-		header->page = page;
-		header->stats_index = static_cast<std::uint16_t>(index);
-		header->flags = FLAG_SLAB;
-		auto* node = reinterpret_cast<FreeNode*>(cursor + HEADER_BYTES);
-		node->next = bucket.free;
-		bucket.free = node;
-		cursor += stride;
-	}
+	return page;
 }
 
-void reclaim_page(
-	Manager& state, std::size_t index, Page* target) noexcept {
-	auto& bucket = state.buckets[index];
-	if (!target || target->live != 0) return;
-
-	FreeNode** free_link = &bucket.free;
-	while (*free_link) {
-		if (header_from_payload(*free_link)->page == target)
-			*free_link = (*free_link)->next;
-		else
-			free_link = &(*free_link)->next;
-	}
-	Page** page_link = &bucket.pages;
-	while (*page_link && *page_link != target)
-		page_link = &(*page_link)->next;
-	if (*page_link == target) *page_link = target->next;
-	if (bucket.empty_pages != 0) --bucket.empty_pages;
-	free_page_memory(target->memory);
+// Free blocks belong to their page, so reclaiming an empty page takes one
+// unlink even when other pages in the bucket are heavily fragmented.
+void reclaim_page(Bucket& bucket, Page* page) noexcept {
+	remove_available(bucket, page);
+	--bucket.pages;
+	--bucket.empty_pages;
+	free_page_memory(page->memory);
 	luax_alloc_stats::record_page_deallocate();
-	delete target;
+	delete page;
 }
 
 void release_slab(Manager& state, void* pointer) noexcept {
@@ -215,14 +207,15 @@ void release_slab(Manager& state, void* pointer) noexcept {
 	Page* page = header->page;
 	if (!page || page->live == 0) return;
 	auto& bucket = state.buckets[page->bucket_index];
+	if (page->live == page->capacity) add_available(bucket, page);
 	auto* node = static_cast<FreeNode*>(pointer);
-	node->next = bucket.free;
-	bucket.free = node;
+	node->next = page->free;
+	page->free = node;
 	if (--page->live == 0) {
 		++bucket.empty_pages;
 		if (bucket.empty_pages >
 			LuaObjectPool::MAX_RETAINED_EMPTY_PAGES)
-			reclaim_page(state, page->bucket_index, page);
+			reclaim_page(bucket, page);
 	}
 }
 
@@ -261,14 +254,26 @@ void* LuaObjectPool::allocate(
 	drain_remote_frees(state);
 	const std::size_t index = bucket_index(size);
 	auto& bucket = state.buckets[index];
-	if (!bucket.free) refill(state, index);
+	auto* page = bucket.available;
+	if (!page) page = refill(bucket, index);
 
-	FreeNode* node = bucket.free;
-	bucket.free = node->next;
-	auto* header = header_from_payload(node);
-	if (header->page->live++ == 0) --bucket.empty_pages;
+	void* payload;
+	if (auto* node = page->free) {
+		page->free = node->next;
+		payload = node;
+	} else {
+		auto* block = page->next_block;
+		page->next_block += page->stride;
+		auto* header = new (block) AllocationHeader();
+		header->page = page;
+		header->stats_index = static_cast<std::uint16_t>(index);
+		header->flags = FLAG_SLAB;
+		payload = block + HEADER_BYTES;
+	}
+	if (page->live++ == 0) --bucket.empty_pages;
+	if (page->live == page->capacity) remove_available(bucket, page);
 	luax_alloc_stats::record_size_allocate(index, size);
-	return node;
+	return payload;
 }
 
 void LuaObjectPool::deallocate(
@@ -313,13 +318,11 @@ void LuaObjectPool::cleanup() noexcept {
 	if (!pool_owner) return;
 	auto& state = manager();
 	drain_remote_frees(state);
-	for (std::size_t index = 0; index < BUCKET_COUNT; ++index) {
-		auto& bucket = state.buckets[index];
-		Page* page = bucket.pages;
+	for (auto& bucket : state.buckets) {
+		Page* page = bucket.available;
 		while (page) {
-			Page* next = page->next;
-			if (page->live == 0)
-				reclaim_page(state, index, page);
+			Page* next = page->next_available;
+			if (page->live == 0) reclaim_page(bucket, page);
 			page = next;
 		}
 	}
@@ -343,8 +346,7 @@ std::size_t LuaObjectPool::page_count() noexcept {
 	auto& state = manager();
 	std::size_t count = 0;
 	for (const auto& bucket : state.buckets)
-		for (auto* page = bucket.pages; page; page = page->next)
-			++count;
+		count += bucket.pages;
 	return count;
 }
 
