@@ -352,14 +352,21 @@ void luax_gc_visit_value(
 	}
 }
 
-LuaObject::LuaObject()
-	: layout_version(next_layout_version()), semantic_version(1) {
+LuaObject::LuaObject() : LuaObject(InlineArray{0}) {}
+
+LuaObject::LuaObject(InlineArray array)
+	: array_part(array.capacity ? reinterpret_cast<LuaValue*>(this + 1) : nullptr, array.capacity) {
 	luax_gc_register(this);
 }
 
 void LuaObject::note_structural_mutation() {
-	layout_version = next_layout_version();
+	layout_version = 0;
 	++semantic_version;
+}
+
+uint64_t LuaObject::cache_layout_version() noexcept {
+	if (!layout_version) layout_version = next_layout_version();
+	return layout_version;
 }
 
 LuaObject::~LuaObject() {
@@ -552,6 +559,21 @@ bool is_integer_key(double d, long long& out) {
 	return false;
 }
 
+namespace {
+
+const LuaValue* find_array_slot(const LuaObject& table, const LuaValue& key) {
+	long long index;
+	if ((key.raw_data() & TAG_MASK) == TAG_INTEGER) {
+		index = key.get<long long>();
+	} else if (key.index() != INDEX_DOUBLE || !is_integer_key(key.get<double>(), index)) {
+		return nullptr;
+	}
+	const auto offset = static_cast<uint64_t>(index) - 1;
+	return offset < table.array_part.size() ? &table.array_part[offset] : nullptr;
+}
+
+} // namespace
+
 std::string value_to_key_string(const LuaValue& key) {
 	switch (key.index()) {
 		case INDEX_STRING:
@@ -564,6 +586,79 @@ std::string value_to_key_string(const LuaValue& key) {
 // ==========================================
 // LuaObject Class Implementation
 // ==========================================
+
+LuaTableArray::~LuaTableArray() {
+	clear();
+	release_storage();
+}
+
+void LuaTableArray::release_storage() noexcept {
+	if (capacity_ && !(capacity_ & INLINE_STORAGE)) {
+		PoolAllocator<LuaValue>{}.deallocate(data_, capacity_);
+	}
+}
+
+void LuaTableArray::reserve(size_t count) {
+	if (count <= capacity()) return;
+	using Allocator = PoolAllocator<LuaValue>;
+	Allocator allocator;
+	if (count > std::allocator_traits<Allocator>::max_size(allocator)) {
+		throw std::length_error("table array is too large");
+	}
+	auto* storage = allocator.allocate(count);
+	std::uninitialized_move_n(data_, size_, storage);
+	std::destroy_n(data_, size_);
+	release_storage();
+	data_ = storage;
+	capacity_ = count;
+}
+
+void LuaTableArray::grow(size_t count) {
+	if (count > capacity()) reserve(std::max(count, size_ * 2));
+}
+
+void LuaTableArray::initialize(std::initializer_list<LuaValue> values) {
+	std::uninitialized_copy_n(values.begin(), values.size(), data_);
+	size_ = values.size();
+}
+
+void LuaTableArray::resize(size_t count) {
+	if (count < size_) {
+		std::destroy_n(data_ + count, size_ - count);
+	} else if (count > size_) {
+		grow(count);
+		std::uninitialized_default_construct_n(data_ + size_, count - size_);
+	}
+	size_ = count;
+}
+
+void LuaTableArray::push_back(LuaValue value) {
+	grow(size_ + 1);
+	std::construct_at(data_ + size_, std::move(value));
+	++size_;
+}
+
+void LuaTableArray::insert(size_t index, LuaValue value) {
+	if (index == size_) {
+		push_back(std::move(value));
+		return;
+	}
+	grow(size_ + 1);
+	std::construct_at(end(), std::move(back()));
+	std::move_backward(data_ + index, end() - 1, end());
+	data_[index] = std::move(value);
+	++size_;
+}
+
+void LuaTableArray::erase(size_t index) {
+	std::move(data_ + index + 1, end(), data_ + index);
+	pop_back();
+}
+
+void LuaTableArray::clear() noexcept {
+	std::destroy_n(data_, size_);
+	size_ = 0;
+}
 
 const LuaValue& LuaObject::get_single_char(unsigned char c) {
 	struct CharCache {
@@ -582,11 +677,25 @@ const LuaValue& LuaObject::get_single_char(unsigned char c) {
 	return cache.values[c];
 }
 
+LuaObject* LuaObject::create() {
+	return new LuaObject();
+}
+
+LuaObject* LuaObject::create_array(size_t capacity) {
+	constexpr InlineArray inline_array{8};
+	if (capacity == 0) return create();
+	if (capacity <= inline_array.capacity) return new (inline_array) LuaObject(inline_array);
+	std::unique_ptr<LuaObject> table(create());
+	table->array_part.reserve(capacity);
+	return table.release();
+}
+
 LuaObject* LuaObject::create(
 	std::initializer_list<PropPair> props,
 	std::initializer_list<LuaValue> arr,
 	LuaObject* mt) {
-	auto obj = std::make_unique<LuaObject>();
+	if (arr.size() == 0 && props.size() == 0 && !mt) return create();
+	std::unique_ptr<LuaObject> obj(create_array(arr.size()));
 	if (props.size() > SMALL_TABLE_THRESHOLD) {
 		obj->properties = std::make_unique<PropMap>();
 		for (const auto& p : props) (*obj->properties)[intern_key(p.first)] = p.second;
@@ -594,7 +703,7 @@ LuaObject* LuaObject::create(
 		obj->small_props.reserve(props.size());
 		for (const auto& p : props) obj->small_props.push_back({intern_key(p.first), p.second});
 	}
-	obj->array_part.assign(arr.begin(), arr.end());
+	if (arr.size() != 0) obj->array_part.initialize(arr);
 	if (mt) obj->set_metatable(mt);
 	return obj.release();
 }
@@ -651,7 +760,7 @@ const LuaValue* LuaMemberCache::cache_own_slot(LuaObject* base, LuaValue* slot) 
 	object = base;
 	value = slot;
 	value_owner = base;
-	object_version = base->layout_version;
+	object_version = base->cache_layout_version();
 	return slot;
 }
 
@@ -681,7 +790,7 @@ LuaValue LuaMemberCache::get_slow(LuaObject* base) {
 		if (auto* slot = base->metatable->find_prop("__index")) {
 			object = base;
 			value = slot;
-			object_version = base->layout_version;
+			object_version = base->cache_layout_version();
 			metatable = base->metatable;
 			metatable_version = metatable->semantic_version;
 		}
@@ -695,8 +804,8 @@ LuaValue LuaMemberCache::get_slow(LuaObject* base) {
 	object = base;
 	value = inherited;
 	value_owner = target;
-	value_owner_version = target->layout_version;
-	object_version = base->layout_version;
+	value_owner_version = target->cache_layout_version();
+	object_version = base->cache_layout_version();
 	metatable = base->metatable;
 	metatable_version = metatable->semantic_version;
 	return *inherited;
@@ -720,13 +829,13 @@ LuaValue LuaAccessCache::get_slow(LuaObject* base, const LuaValue& lookup_key) {
 	object = nullptr;
 	value = nullptr;
 	if (!base) return LuaValue();
-	if (const auto* slot = array_slot(base, lookup_key); slot && !slot->is_nil()) return *slot;
+	if (const auto* slot = find_array_slot(*base, lookup_key); slot && !slot->is_nil()) return *slot;
 	LuaValue* own = base->find_prop(lookup_key);
 	if (own && !own->is_nil()) {
 		key = lookup_key;
 		object = base;
 		value = own;
-		object_version = base->layout_version;
+		object_version = base->cache_layout_version();
 		initialized = true;
 		return *own;
 	}
@@ -745,7 +854,7 @@ void LuaAccessCache::set_slow(LuaObject* base, const LuaValue& lookup_key, const
 		key = lookup_key;
 		object = base;
 		value = own;
-		object_version = base->layout_version;
+		object_version = base->cache_layout_version();
 		initialized = true;
 	}
 }
@@ -754,13 +863,7 @@ LuaValue LuaObject::get_item_internal(const LuaValue& key, int depth) {
 	if (depth > 100) [[unlikely]] return LuaValue();
 
 	// a. Check Array Part
-	if (key.index() == INDEX_INTEGER) {
-		long long idx = key.get<long long>();
-		if (idx >= 1 && idx <= (long long)array_part.size()) {
-			const LuaValue& res = array_part[idx - 1];
-			if (res.index() != INDEX_NIL) return res;
-		}
-	}
+	if (const auto* slot = find_array_slot(*this, key); slot && !slot->is_nil()) return *slot;
 
 	// b. Check Hash Part
 	LuaValue* val_ptr = find_prop(key);
@@ -825,13 +928,8 @@ LuaTask lua_get_member_async(
 			}
 
 			auto* object = base.get<LuaObject*>();
-			if (key.index() == INDEX_INTEGER) {
-				const auto index = key.get<long long>();
-				if (index >= 1 && index <= static_cast<long long>(object->array_part.size())) {
-					const auto& own = object->array_part[static_cast<size_t>(index - 1)];
-					if (!own.is_nil()) return completed_value(own);
-				}
-			}
+			if (const auto* slot = find_array_slot(*object, key); slot && !slot->is_nil())
+				return completed_value(*slot);
 			if (auto* own = object->find_prop(key); own && !own->is_nil())
 				return completed_value(*own);
 
@@ -856,12 +954,8 @@ LuaTask lua_set_member_async(
 			"attempt to index a " + get_lua_type_name(base) + " value");
 	}
 	auto* object = base.get<LuaObject*>();
-	bool has_own_value = false;
-	if (key.index() == INDEX_INTEGER) {
-		const auto index = key.get<long long>();
-		has_own_value = index >= 1 && index <= static_cast<long long>(object->array_part.size()) &&
-			!object->array_part[static_cast<size_t>(index - 1)].is_nil();
-	}
+	const auto* slot = find_array_slot(*object, key);
+	bool has_own_value = slot && !slot->is_nil();
 	if (!has_own_value) {
 		if (auto* own = object->find_prop(key); own && !own->is_nil()) has_own_value = true;
 	}
@@ -994,7 +1088,7 @@ void LuaObject::set_item(const LuaValue& key, const LuaValue& value) {
 			return;
 		}
 		else if (value.index() != INDEX_NIL && idx < (long long)array_part.size() + 100) {
-			array_part.resize(idx, LuaValue());
+			array_part.resize(idx);
 			array_part[idx - 1] = value;
 			note_structural_mutation();
 			return;
@@ -1045,7 +1139,7 @@ void LuaObject::set_item(long long idx, const LuaValue& value) {
 			if (array_part.size() == old_size) note_value_mutation(); else note_structural_mutation();
 			return;
 		} else if (value.index() != INDEX_NIL && idx < (long long)array_part.size() + 100) {
-			if (idx > (long long)array_part.size()) array_part.resize((size_t)idx, LuaValue());
+			array_part.resize((size_t)idx);
 			array_part[idx - 1] = value;
 			note_structural_mutation();
 			return;
@@ -1241,7 +1335,7 @@ void LuaObject::table_insert(const LuaValue& value) {
 void LuaObject::table_insert(long long pos, const LuaValue& value) {
 	long long current_size = static_cast<long long>(array_part.size());
 	if (pos >= 1 && pos <= current_size + 1) {
-		array_part.insert(array_part.begin() + (pos - 1), value);
+		array_part.insert(pos - 1, value);
 		note_structural_mutation();
 	}
 }
@@ -1598,7 +1692,7 @@ void lua_rawset(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 			out.assign({args[0]});
 			return;
 		} else if (value.index() != INDEX_NIL && idx < 1000000) {
-			table->array_part.resize(idx, LuaValue());
+			table->array_part.resize(idx);
 			table->array_part[idx - 1] = value;
 			table->note_structural_mutation();
 			out.assign({args[0]});
@@ -2047,6 +2141,11 @@ LuaValue LuaCallable::call0(LuaValueVector& out) {
 LuaValue lua_call1_slow(const LuaValue& callable, const LuaValue& a1) {
 	LuaRetBufGuard guard;
 	return lua_call1(callable, guard.buf, a1);
+}
+
+LuaValue lua_call2_slow(const LuaValue& callable, const LuaValue& a1, const LuaValue& a2) {
+	LuaRetBufGuard guard;
+	return lua_call2(callable, guard.buf, a1, a2);
 }
 
 LuaValue LuaCallable::call1(LuaValueVector& out, const LuaValue& a1) {

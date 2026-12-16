@@ -600,11 +600,10 @@ int lua_rawgetp(lua_State* state, int index, const void* key) {
 
 void lua_createtable(lua_State* state, int array_count, int property_count) {
 	check_state_owner(state);
-	auto* table = LuaObject::create();
-	if (array_count > 0) table->array_part.reserve(static_cast<std::size_t>(array_count));
+	LuaValue table = LuaObject::create_array(array_count > 0 ? static_cast<std::size_t>(array_count) : 0);
 	if (property_count > static_cast<int>(LuaObject::SMALL_TABLE_THRESHOLD))
-		table->properties = std::make_unique<LuaObject::PropMap>();
-	state->stack.emplace_back(table);
+		get_object(table)->properties = std::make_unique<LuaObject::PropMap>();
+	state->stack.push_back(std::move(table));
 }
 
 void* lua_newuserdatauv(lua_State* state, size_t size, int user_values) {

@@ -28,9 +28,12 @@ namespace LuaPattern {
 		} capture[LUA_MAXCAPTURES];
 	};
 
-	static bool check_class(int c, int cl) {
+	static bool match_class(int c, int cl) {
+		// Lua's class letters are ASCII. Character membership still uses the
+		// current locale, and uppercase class letters complement the result.
+		const int lower = cl | 0x20;
 		bool res;
-		switch (tolower(cl)) {
+		switch (lower) {
 		case 'a': res = isalpha(c);
 			break;
 		case 'c': res = iscntrl(c);
@@ -55,11 +58,7 @@ namespace LuaPattern {
 			break;
 		default: return (cl == c);
 		}
-		return (islower(cl) ? res : !res);
-	}
-
-	static bool match_class(int c, int cl) {
-		return (tolower(cl) == 'z' && c == 0) || check_class(c, cl);
+		return cl == lower ? res : !res;
 	}
 
 	static bool match_bracket_class(int c, const char* p, const char* ec) {

@@ -32,16 +32,41 @@ int main() {
 	assert(lua_equals(LuaValue(false), false));
 	assert(!lua_equals(LuaValue(false), 0LL));
 
-	// Cache layout identities must not collide when a mutated table is followed
-	// by a new allocation. Access caches retain raw slot addresses and rely on
-	// this identity to reject a recycled object address.
+	// Slot caches get a unique identity only after observing a table layout.
 	{
 		LuaValue first = LuaObject::create();
 		auto* first_object = first.get<LuaObject*>();
+		first_object->set("key", LuaValue(1LL));
+		assert(first_object->layout_version == 0);
+		LuaMemberCache cache("key");
+		assert(cache.get(first).get<long long>() == 1);
+		const auto cached_version = first_object->layout_version;
+		assert(cached_version != 0);
 		first_object->set("structural-change", LuaValue(true));
-		const auto mutated_version = first_object->layout_version;
+		assert(first_object->layout_version == 0);
+		assert(cache.get(first).get<long long>() == 1);
+		assert(first_object->layout_version != cached_version);
 		LuaValue second = LuaObject::create();
-		assert(mutated_version != second.get<LuaObject*>()->layout_version);
+		second.get<LuaObject*>()->set("key", LuaValue(2LL));
+		assert(cache.get(second).get<long long>() == 2);
+		assert(first_object->layout_version != second.get<LuaObject*>()->layout_version);
+	}
+	assert_full_collection(baseline);
+
+	// Small arrays keep their slots with the owning object until the array grows.
+	{
+		LuaValue table = LuaObject::create({}, {1LL, 2LL, 3LL, 4LL, 5LL});
+		auto* object = table.get<LuaObject*>();
+		auto* original = object->array_part.begin();
+		assert(static_cast<const void*>(original) == static_cast<const void*>(object + 1));
+		object->table_insert(2, table);
+		assert(object->array_part.begin() == original);
+		object->array_part.erase(1);
+		assert(object->get_item(2LL).get<long long>() == 2);
+		object->set_item(9LL, table);
+		assert(object->array_part.begin() != original);
+		assert(object->get_item(9LL).get<LuaObject*>() == object);
+		assert(object->get_item(5LL).get<long long>() == 5);
 	}
 	assert_full_collection(baseline);
 

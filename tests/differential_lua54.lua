@@ -273,3 +273,30 @@ local function table_key_cases()
         rawequal(numbers[2], numbers[3]), rawequal(first, second))
 end
 table_key_cases()
+
+local function float_array_key_cases()
+    local function get(t, k) return t[k] end
+    local t = {42, 18}
+    local key = 1.0
+    local initial = get(t, key)
+    t[key] = 43
+    t[1.5] = "fractional"
+    t[1000.0] = "sparse"
+    print("CASE", "float-array-keys", initial, get(t, key), t[1], get(t, 1.5), get(t, 1000), rawget(t, key))
+
+    setmetatable(t, {__index = function(_, k)
+        coroutine.yield("missing-index")
+        return k == 3
+    end})
+    local co = coroutine.create(function()
+        local existing = t[key]
+        local missing = t[3.0]
+        return existing, missing
+    end)
+    local ok, result = coroutine.resume(co)
+    print("CASE", "float-index-yield", ok, result)
+    local missing
+    ok, result, missing = coroutine.resume(co)
+    print("CASE", "float-index-return", ok, result, missing)
+end
+float_array_key_cases()

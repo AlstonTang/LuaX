@@ -18,13 +18,13 @@ int main() {
 
 	const auto pages_before = LuaObjectPool::page_count();
 	std::vector<void*> blocks;
-	blocks.reserve(360);
-	for (std::size_t index = 0; index < 360; ++index) {
+	blocks.reserve(2500);
+	for (std::size_t index = 0; index < 2500; ++index) {
 		void* block = LuaObjectPool::allocate(900);
 		*static_cast<std::size_t*>(block) = index;
 		blocks.push_back(block);
 	}
-	assert(LuaObjectPool::page_count() >= pages_before + 4);
+	assert(LuaObjectPool::page_count() >= pages_before + 32);
 	// Make every page available, then reclaim pages out of list order.
 	for (std::size_t index = 0; index < blocks.size(); index += 2)
 		LuaObjectPool::deallocate(blocks[index], 900);
@@ -64,6 +64,7 @@ int main() {
 
 	LuaObjectPool::cleanup();
 	assert(LuaObjectPool::empty_page_count() == 0);
+	assert(LuaObjectPool::reserved_bytes() == LuaObjectPool::page_count() * LuaObjectPool::PAGE_BYTES);
 	LuaObjectPool::shutdown();
 	void* shutdown_fallback = LuaObjectPool::allocate(32);
 	assert(LuaObjectPool::is_fallback_allocation(shutdown_fallback));

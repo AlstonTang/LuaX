@@ -69,6 +69,10 @@ struct Bucket {
 
 struct Manager {
 	std::array<Bucket, LuaObjectPool::BUCKET_COUNT> buckets;
+#if defined(__linux__)
+	std::array<std::uintptr_t, 32> retired_pages;
+	std::size_t retired_count{0};
+#endif
 	std::atomic_flag owner_claimed{};
 	std::mutex remote_mutex;
 	std::vector<void*> remote_frees;
@@ -136,8 +140,11 @@ void* allocate_fallback(
 	return payload;
 }
 
-void* allocate_page_memory() {
+void* allocate_page_memory([[maybe_unused]] Manager& state) {
 #if defined(__linux__)
+	if (state.retired_count != 0) {
+		return reinterpret_cast<void*>(state.retired_pages[--state.retired_count]);
+	}
 	void* memory = mmap(
 		nullptr, LuaObjectPool::PAGE_BYTES, PROT_READ | PROT_WRITE,
 		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -150,9 +157,34 @@ void* allocate_page_memory() {
 #endif
 }
 
-void free_page_memory(void* memory) noexcept {
+void flush_retired_pages([[maybe_unused]] Manager& state) noexcept {
 #if defined(__linux__)
-	if (memory) (void)munmap(memory, LuaObjectPool::PAGE_BYTES);
+	auto* page = state.retired_pages.data();
+	auto* end = page + state.retired_count;
+	std::sort(page, end);
+	while (page != end) {
+		const auto start = *page++;
+		auto limit = start + LuaObjectPool::PAGE_BYTES;
+		while (page != end && *page == limit) {
+			++page;
+			limit += LuaObjectPool::PAGE_BYTES;
+		}
+		(void)munmap(reinterpret_cast<void*>(start), limit - start);
+	}
+	state.retired_count = 0;
+#endif
+}
+
+void release_page_memory([[maybe_unused]] Manager& state, void* memory) noexcept {
+#if defined(__linux__)
+	// A bounded set of empty mappings can be reused by any size class. Return
+	// adjacent ranges to the OS together when the batch fills or on cleanup.
+	if (!state.shutdown.load(std::memory_order_relaxed)) {
+		state.retired_pages[state.retired_count++] = reinterpret_cast<std::uintptr_t>(memory);
+		if (state.retired_count == state.retired_pages.size()) flush_retired_pages(state);
+		return;
+	}
+	(void)munmap(memory, LuaObjectPool::PAGE_BYTES);
 #else
 	::operator delete(
 		memory, std::align_val_t(LuaObjectPool::ALIGNMENT));
@@ -172,10 +204,10 @@ void remove_available(Bucket& bucket, Page* page) noexcept {
 	if (page->next_available) page->next_available->previous_available = page->previous_available;
 }
 
-Page* refill(Bucket& bucket, std::size_t index) {
+Page* refill(Manager& state, Bucket& bucket, std::size_t index) {
 	auto* page = new Page();
 	try {
-		page->memory = allocate_page_memory();
+		page->memory = allocate_page_memory(state);
 	} catch (...) {
 		delete page;
 		throw;
@@ -193,11 +225,11 @@ Page* refill(Bucket& bucket, std::size_t index) {
 
 // Free blocks belong to their page, so reclaiming an empty page takes one
 // unlink even when other pages in the bucket are heavily fragmented.
-void reclaim_page(Bucket& bucket, Page* page) noexcept {
+void reclaim_page(Manager& state, Bucket& bucket, Page* page) noexcept {
 	remove_available(bucket, page);
 	--bucket.pages;
 	--bucket.empty_pages;
-	free_page_memory(page->memory);
+	release_page_memory(state, page->memory);
 	luax_alloc_stats::record_page_deallocate();
 	delete page;
 }
@@ -215,7 +247,7 @@ void release_slab(Manager& state, void* pointer) noexcept {
 		++bucket.empty_pages;
 		if (bucket.empty_pages >
 			LuaObjectPool::MAX_RETAINED_EMPTY_PAGES)
-			reclaim_page(bucket, page);
+			reclaim_page(state, bucket, page);
 	}
 }
 
@@ -255,7 +287,7 @@ void* LuaObjectPool::allocate(
 	const std::size_t index = bucket_index(size);
 	auto& bucket = state.buckets[index];
 	auto* page = bucket.available;
-	if (!page) page = refill(bucket, index);
+	if (!page) page = refill(state, bucket, index);
 
 	void* payload;
 	if (auto* node = page->free) {
@@ -322,10 +354,11 @@ void LuaObjectPool::cleanup() noexcept {
 		Page* page = bucket.available;
 		while (page) {
 			Page* next = page->next_available;
-			if (page->live == 0) reclaim_page(bucket, page);
+			if (page->live == 0) reclaim_page(state, bucket, page);
 			page = next;
 		}
 	}
+	flush_retired_pages(state);
 }
 
 void LuaObjectPool::shutdown() noexcept {
@@ -359,5 +392,9 @@ std::size_t LuaObjectPool::empty_page_count() noexcept {
 }
 
 std::size_t LuaObjectPool::reserved_bytes() noexcept {
-	return page_count() * PAGE_BYTES;
+	std::size_t pages = page_count();
+#if defined(__linux__)
+	pages += manager().retired_count;
+#endif
+	return pages * PAGE_BYTES;
 }

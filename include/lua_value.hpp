@@ -26,6 +26,7 @@
 
 // Forward declarations for types used in LuaValue
 class LuaObject;
+class LuaTableArray;
 struct LuaCallable;
 class LuaCoroutine;
 struct LuaString;
@@ -277,6 +278,7 @@ public:
 		assign(values);
 		return *this;
 	}
+	LuaSmallResults& operator=(const LuaTableArray& values);
 
 	[[nodiscard]] bool empty() const noexcept { return size_ == 0; }
 	[[nodiscard]] size_type size() const noexcept { return size_; }

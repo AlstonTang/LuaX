@@ -3841,8 +3841,8 @@ function CppTranslator:translate_recursive(ast_root, file_name, for_header, curr
 			local global_cache_decls, local_cache_decls = emit_cache_declarations(ctx)
 			local buffer_decl = "    LuaValueVector out_result;\n    LuaRetBufGuard _ret_buf_guard; LuaValueVector& _func_ret_buf = _ret_buf_guard.buf;\n"
 			local main_function_start = "int main(int argc, char* argv[]) {\n" ..
-										"init_G(argc, argv);\n" .. local_cache_decls .. buffer_decl
-			local main_function_end = "\n    goto luax_main_exit;\nluax_main_exit:\n    luax_cleanup();\n    return 0;\n}"
+											"init_G(argc, argv);\n{\n" .. local_cache_decls .. buffer_decl
+			local main_function_end = "\n    goto luax_main_exit;\n}\nluax_main_exit:\n    luax_cleanup();\n    return 0;\n}"
 			return header .. global_cache_decls .. main_function_start .. generated_code .. main_function_end, ctx
 		end
 	else

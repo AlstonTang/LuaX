@@ -56,7 +56,7 @@ void table_sort(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 	}
 
 	// table.sort usually only sorts the array part (1 to #list)
-	// Since we are using std::vector, we sort the array_part directly.
+	// Array slots are contiguous, including in small tables.
 	std::sort(table->array_part.begin(), table->array_part.end(),
 	          [&](const LuaValue& a, const LuaValue& b) {
 		          if (comp_func) {
@@ -75,10 +75,9 @@ void table_sort(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 
 // table.pack(...)
 void table_pack(const LuaValue* args, size_t n_args, LuaValueVector& out) {
-	auto new_table = new LuaObject();
+	LuaValue result = LuaObject::create_array(n_args);
+	auto* new_table = get_object(result);
 
-	// Efficiently populate the vector
-	new_table->array_part.reserve(n_args);
 	for (size_t i = 0; i < n_args; ++i) {
 		new_table->array_part.push_back(args[i]);
 	}
@@ -86,7 +85,7 @@ void table_pack(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 	// Lua's table.pack also sets the "n" field to the number of arguments
 	new_table->set("n", static_cast<double>(n_args));
 
-	out.assign({new_table});
+	out.assign_one(std::move(result));
 }
 
 // table.move(a1, f, e, t [, a2])
@@ -160,7 +159,7 @@ void table_insert(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 		const LuaValue& val = args[2];
 
 		if (pos >= 1 && pos <= static_cast<long long>(table->array_part.size() + 1)) {
-			table->array_part.insert(table->array_part.begin() + (pos - 1), val);
+			table->array_part.insert(pos - 1, val);
 			table->note_structural_mutation();
 		}
 		else {
@@ -188,7 +187,7 @@ void table_remove(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 	}
 
 	LuaValue removed_val = table->array_part[pos - 1];
-	table->array_part.erase(table->array_part.begin() + (pos - 1));
+	table->array_part.erase(pos - 1);
 	table->note_structural_mutation();
 
 	out.assign({removed_val});

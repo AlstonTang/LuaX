@@ -698,6 +698,53 @@ inline LuaCallable* make_specialized_callable(FVar&& v) {
 	return new LuaEnvironmentCallable<Arity, Environment>(std::move(environment));
 }
 
+// Small table literals can place their array slots immediately after the table
+// header. On growth the array moves to the same pool used by other table arrays.
+class LuaTableArray {
+public:
+	LuaTableArray() = default;
+	LuaTableArray(const LuaTableArray&) = delete;
+	LuaTableArray& operator=(const LuaTableArray&) = delete;
+	~LuaTableArray();
+
+	[[nodiscard]] size_t size() const noexcept { return size_; }
+	[[nodiscard]] bool empty() const noexcept { return size_ == 0; }
+	LuaValue* begin() noexcept { return data_; }
+	LuaValue* end() noexcept { return data_ + size_; }
+	const LuaValue* begin() const noexcept { return data_; }
+	const LuaValue* end() const noexcept { return data_ + size_; }
+	LuaValue& operator[](size_t index) noexcept { return data_[index]; }
+	const LuaValue& operator[](size_t index) const noexcept { return data_[index]; }
+	LuaValue& back() noexcept { return data_[size_ - 1]; }
+
+	void reserve(size_t count);
+	void resize(size_t count);
+	void push_back(LuaValue value);
+	void pop_back() noexcept { std::destroy_at(data_ + --size_); }
+	void insert(size_t index, LuaValue value);
+	void erase(size_t index);
+	void clear() noexcept;
+
+private:
+	friend class LuaObject;
+	static constexpr size_t INLINE_STORAGE = size_t{1} << (sizeof(size_t) * CHAR_BIT - 1);
+	LuaValue* data_{nullptr};
+	size_t size_{0};
+	size_t capacity_{0};
+
+	LuaTableArray(LuaValue* storage, size_t capacity) noexcept
+		: data_(storage), capacity_(capacity ? capacity | INLINE_STORAGE : 0) {}
+	[[nodiscard]] size_t capacity() const noexcept { return capacity_ & ~INLINE_STORAGE; }
+	void release_storage() noexcept;
+	void grow(size_t count);
+	void initialize(std::initializer_list<LuaValue> values);
+};
+
+inline LuaSmallResults& LuaSmallResults::operator=(const LuaTableArray& values) {
+	assign(values.begin(), values.end());
+	return *this;
+}
+
 // LuaObject Definition
 class LuaObject : public LuaRefCounted {
 public:
@@ -778,12 +825,12 @@ public:
 	using PropMap = LuaFlatMap;
 	std::unique_ptr<PropMap> properties;
 	
-	std::vector<LuaValue, PoolAllocator<LuaValue>> array_part;
+	LuaTableArray array_part;
 	LuaObject* metatable = nullptr;
-	// Address stability and semantic mutations are intentionally separate. Value
-	// overwrites preserve cached slots; insertions/deletions/storage migration do not.
-	uint64_t layout_version;
-	uint64_t semantic_version;
+	// Zero means no slot cache holds this layout. Value overwrites preserve
+	// cached slots, while structural changes invalidate them.
+	uint64_t layout_version{0};
+	uint64_t semantic_version{1};
 	
 	static const size_t SMALL_TABLE_THRESHOLD = 8; // Shrink threshold to keep small_props small
 
@@ -794,8 +841,10 @@ public:
 		return v;
 	}
 
+	static LuaObject* create();
+	static LuaObject* create_array(size_t capacity);
 	static LuaObject* create(
-		std::initializer_list<PropPair> props = {},
+		std::initializer_list<PropPair> props,
 		std::initializer_list<LuaValue> arr = {},
 		LuaObject* mt = nullptr
 	);
@@ -842,6 +891,7 @@ public:
 	}
 	void note_value_mutation() { ++semantic_version; }
 	void note_structural_mutation();
+	uint64_t cache_layout_version() noexcept;
 
 	// Internal property accessors
 	LuaValue* find_prop(const LuaValue& key);
@@ -861,6 +911,13 @@ public:
 	static std::string_view intern(std::string_view sv);
 	static const LuaValue& get_single_char(unsigned char c);
 private:
+	struct InlineArray { size_t capacity; };
+	LuaObject(InlineArray array);
+	void* operator new(size_t size, InlineArray array) {
+		return LuaObject::operator new(size + array.capacity * sizeof(LuaValue));
+	}
+	void operator delete(void* ptr, InlineArray) noexcept { LuaObject::operator delete(ptr, 0); }
+
 	// Internal version that tracks depth to prevent Segfaults
 	LuaValue get_item_internal(const LuaValue& key, int depth);
 };
@@ -1297,11 +1354,12 @@ LUAX_FORCE_INLINE LuaValue lua_call1(const LuaValue& callable, const LuaValue& a
 	return lua_call1_slow(callable, a1);
 }
 
-inline LuaValue lua_call2(const LuaValue& callable, const LuaValue& a1, const LuaValue& a2) {
+LuaValue lua_call2_slow(const LuaValue& callable, const LuaValue& a1, const LuaValue& a2);
+
+LUAX_FORCE_INLINE LuaValue lua_call2(const LuaValue& callable, const LuaValue& a1, const LuaValue& a2) {
 	if ((callable.raw_data() & TAG_MASK) == TAG_FUNCTION) [[likely]]
 		return reinterpret_cast<LuaCallable*>(callable.raw_data() & PAYLOAD_MASK)->call2(a1, a2);
-	LuaRetBufGuard guard;
-	return lua_call2(callable, guard.buf, a1, a2);
+	return lua_call2_slow(callable, a1, a2);
 }
 
 inline LuaValue lua_call3(const LuaValue& callable, const LuaValue& a1, const LuaValue& a2, const LuaValue& a3) {

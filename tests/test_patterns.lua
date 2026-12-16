@@ -9,6 +9,11 @@ same(("<first><second>"):match("^<(.-)><(.-)>$"), "first", "first minimal captur
 same(select(2, ("<first><second>"):match("^<(.-)><(.-)>$")), "second", "second minimal capture")
 same(("abc123"):match("^(%a+)(%d+)$"), "abc", "anchored class capture")
 same(select(2, ("abc123"):match("^(%a+)(%d+)$")), "123", "second class capture")
+same(("a12"):match("%A+"), "12", "negated alphabetic class")
+same(("a_9"):match("[%W]"), "_", "negated class inside brackets")
+local nul = string.char(0)
+same(nul:match("%z"), nul, "zero byte class")
+same(nul:match("%Z"), nil, "negated zero byte class")
 same(("abcabc"):match("^(%a+)%1$"), "abc", "backreference")
 same(("abc"):match("()b"), 2, "position capture")
 
