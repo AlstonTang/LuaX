@@ -998,6 +998,23 @@ struct LuaAccessCache {
 	bool initialized{false};
 
 	LuaValue get_slow(LuaObject* base, const LuaValue& lookup_key);
+	LUAX_FORCE_INLINE LuaValue get_integer(LuaObject* base, long long index) {
+		const auto offset = static_cast<uint64_t>(index) - 1;
+		if (base && offset < base->array_part.size()) [[likely]] {
+			const auto& slot = base->array_part[offset];
+			if (!slot.is_nil()) return slot;
+		}
+		const LuaValue lookup_key(index);
+		if (initialized && value && base && base == object && base->layout_version == object_version &&
+			key.raw_data() == lookup_key.raw_data()) return *value;
+		return get_slow(base, lookup_key);
+	}
+	LUAX_FORCE_INLINE LuaValue get_integer(const LuaValue& base, long long index) {
+		const auto raw = base.raw_data();
+		if ((raw & TAG_MASK) == TAG_OBJECT) [[likely]]
+			return get_integer(reinterpret_cast<LuaObject*>(raw & PAYLOAD_MASK), index);
+		return lua_get_member(base, LuaValue(index));
+	}
 	LUAX_FORCE_INLINE LuaValue get(LuaObject* base, const LuaValue& lookup_key) {
 		if (initialized && base == object && value && base &&
 			base->layout_version == object_version && LuaValueEq{}(key, lookup_key)) [[likely]]
@@ -1272,11 +1289,12 @@ inline LuaValue lua_call0(const LuaValue& callable) {
 	return lua_call0(callable, guard.buf);
 }
 
-inline LuaValue lua_call1(const LuaValue& callable, const LuaValue& a1) {
+LuaValue lua_call1_slow(const LuaValue& callable, const LuaValue& a1);
+
+LUAX_FORCE_INLINE LuaValue lua_call1(const LuaValue& callable, const LuaValue& a1) {
 	if ((callable.raw_data() & TAG_MASK) == TAG_FUNCTION) [[likely]]
 		return reinterpret_cast<LuaCallable*>(callable.raw_data() & PAYLOAD_MASK)->call1(a1);
-	LuaRetBufGuard guard;
-	return lua_call1(callable, guard.buf, a1);
+	return lua_call1_slow(callable, a1);
 }
 
 inline LuaValue lua_call2(const LuaValue& callable, const LuaValue& a1, const LuaValue& a2) {

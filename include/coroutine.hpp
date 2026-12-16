@@ -84,23 +84,43 @@ inline bool is_coroutine_yield(const LuaValue& callable) {
 
 LuaValue coroutine_status_value(const LuaValue& thread);
 
+inline bool try_coroutine_status(const LuaValue& callable, LuaValueVector& out,
+	const LuaValue& thread) {
+	if (callable.raw_data() != LuaValue(LUA_C_FUNC(coroutine_status)).raw_data()) return false;
+	out.assign_one(coroutine_status_value(thread));
+	return true;
+}
+
 inline LuaValue lua_coroutine_status(const LuaValue& callable, const LuaValue& thread) {
 	if (callable.raw_data() == LuaValue(LUA_C_FUNC(coroutine_status)).raw_data()) [[likely]]
 		return coroutine_status_value(thread);
 	return lua_call1(callable, thread);
 }
 
+inline bool is_coroutine_resume(const LuaValue& callable, const LuaValue& thread) {
+	return callable.raw_data() == LuaValue(LUA_C_FUNC(coroutine_resume)).raw_data() &&
+		(thread.raw_data() & TAG_MASK) == TAG_CORO;
+}
+
 inline void lua_coroutine_resume(const LuaValue& callable, LuaValueVector& out,
 	const LuaValue& thread, const LuaValue& value) {
-	if (callable.raw_data() == LuaValue(LUA_C_FUNC(coroutine_resume)).raw_data() &&
-		(thread.raw_data() & TAG_MASK) == TAG_CORO) [[likely]] {
+	if (is_coroutine_resume(callable, thread)) [[likely]] {
 		const LuaValue target = thread;
 		const LuaValue argument = value;
 		out.clear();
 		target.get<LuaCoroutine*>()->resume(&argument, 1, out);
-		return;
+	} else {
+		call_lua_value(callable, out, thread, value);
 	}
-	call_lua_value(callable, out, thread, value);
+}
+
+// The generated await path already owns these arguments in a separate array.
+inline bool try_coroutine_resume(const LuaValue& callable, LuaValueVector& out,
+	const LuaValue (&args)[2]) {
+	if (!is_coroutine_resume(callable, args[0])) return false;
+	out.clear();
+	args[0].get<LuaCoroutine*>()->resume(args + 1, 1, out);
+	return true;
 }
 
 // Generated calls use this awaiter after resolving the actual builtin.
@@ -115,6 +135,7 @@ struct LuaYieldAwaiter {
 		promise = &handle.promise();
 		auto& values = promise->yielded_values;
 		if (count == 0) values.clear();
+		else if (count == 1) values.assign_one(std::move(args[0]));
 		else values.assign(std::make_move_iterator(args), std::make_move_iterator(args + count));
 		promise->has_yielded = true;
 	}

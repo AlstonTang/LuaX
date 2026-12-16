@@ -693,7 +693,10 @@ register_handler("binary_expression", function(ctx, node, depth)
 		return temp_var
 	end
 
-	if ctx.async_mode and node:meta().resumable_operation then
+	-- A string literal cannot participate in an equality metamethod. Its
+	-- other operand can still suspend while being evaluated.
+	if ctx.async_mode and node:meta().resumable_operation and
+		not ((operator == "==" or operator == "~=") and (node[5][1][1] == "string" or node[5][2][1] == "string")) then
 		local operation_names = {
 			["+"]="Add", ["-"]="Sub", ["*"]="Mul", ["/"]="Div", ["//"]="IDiv",
 			["%"]="Mod", ["^"]="Pow", [".."]="Concat", ["=="]="Eq", ["~="]="Ne",
@@ -985,8 +988,11 @@ register_handler("table_index_expression", function(ctx, node, depth)
 		ctx:add_statement("LuaValue " .. temp .. " = get_return_value(" .. ctx:use_ret_buf() .. ", 0);\n")
 		return temp
 	end
+	-- Literal integer subscripts have a fixed key, so a present array slot can be
+	-- read without touching a per-site hash cache.
 	local cache = ctx:get_dynamic_access_cache()
-	return cache .. ".get(" .. translated_base .. ", " .. translated_index .. ")"
+	local helper = index_node[1] == "integer" and ".get_integer(" or ".get("
+	return cache .. helper .. translated_base .. ", " .. translated_index .. ")"
 end)
 
 register_handler("expression_list", function(ctx, node, depth)
@@ -1299,10 +1305,12 @@ StringMethodHandlers["gsub"] = function(ctx, node, base_node, depth, opts) retur
 
 register_handler("call_expression", function(ctx, node, depth, opts)
 	local func_node = node[5][1]
+	local coroutine_member
 	
 	if func_node[1] == "member_expression" then
 		local base = func_node[5][1]
 		local member = func_node[5][2]
+		if base[1] == "identifier" and base[3] == "coroutine" then coroutine_member = member[3] end
 		if base[1] == "identifier" and lua_global_libraries[base[3]] then
 			ctx:add_runtime_header(base[3])
 		elseif base[1] == "string" then
@@ -1398,9 +1406,7 @@ register_handler("call_expression", function(ctx, node, depth, opts)
 	if ctx.async_mode and node:meta().resumable_call then
 		local callable_temp = "async_callable_" .. ctx:get_unique_id()
 		ctx:add_statement("LuaValue " .. callable_temp .. " = " .. translated_func_access .. ";\n")
-		local yield_candidate = func_node[1] == "member_expression" and
-			func_node[5][1][1] == "identifier" and func_node[5][1][3] == "coroutine" and
-			func_node[5][2][3] == "yield"
+		local yield_candidate = coroutine_member == "yield"
 		local args_pointer, args_count = "nullptr", "0"
 		if is_vector then
 			args_pointer, args_count = args_code .. ".data()", args_code .. ".size()"
@@ -1410,11 +1416,22 @@ register_handler("call_expression", function(ctx, node, depth, opts)
 				"LuaValue " .. args_pointer .. "[] = {" .. args_code .. "};\n")
 		end
 		ctx:add_statement(ctx:frame_snapshot_code())
+		local guarded_call = nil
+		if not is_vector and coroutine_member == "resume" and num_args == 2 then
+			guarded_call = "try_coroutine_resume(" .. callable_temp .. ", " .. ctx:use_ret_buf() ..
+				", " .. args_pointer .. ")"
+		elseif not is_vector and coroutine_member == "status" and num_args == 1 then
+			guarded_call = "try_coroutine_status(" .. callable_temp .. ", " .. ctx:use_ret_buf() ..
+				", " .. args_pointer .. "[0])"
+		end
 		if yield_candidate then
 			ctx.required_runtime_headers["coroutine"] = true
 			ctx:add_statement("if (_call_context.continuation_aware && is_coroutine_yield(" .. callable_temp .. ")) {\n")
 			ctx:add_statement("co_await LuaYieldAwaiter{" .. args_pointer .. ", " .. args_count .. ", " ..
 				ctx:use_ret_buf() .. "};\n} else {\n")
+		elseif guarded_call then
+			ctx.required_runtime_headers["coroutine"] = true
+			ctx:add_statement("if (!" .. guarded_call .. ") {\n")
 		end
 		ctx:add_statement("_frame_snapshot.push_back(" .. callable_temp .. ");\n")
 		if args_pointer ~= "nullptr" then
@@ -1423,7 +1440,7 @@ register_handler("call_expression", function(ctx, node, depth, opts)
 		end
 		ctx:add_statement(ctx:use_ret_buf() .. " = co_await lua_call_async(_call_context, " ..
 			callable_temp .. ", " .. args_pointer .. ", " .. args_count .. ");\n")
-		if yield_candidate then ctx:add_statement("}\n") end
+		if yield_candidate or guarded_call then ctx:add_statement("}\n") end
 		if opts.discard then return "" end
 		if opts.multiret then return ctx:use_ret_buf() end
 		local temp_var = "call_res_" .. ctx:get_unique_id()
@@ -1487,8 +1504,6 @@ register_handler("call_expression", function(ctx, node, depth, opts)
 		end
 	end
 	
-	local coroutine_member = func_node[1] == "member_expression" and
-		func_node[5][1][1] == "identifier" and func_node[5][1][3] == "coroutine" and func_node[5][2][3]
 	if not opts.multiret and not is_vector and num_args <= 3 then
 		local call_expr
 		if not opts.discard and num_args == 1 and coroutine_member == "status" then
@@ -2994,8 +3009,8 @@ local function analyze_resumability(ast)
 	end
 	collect(ast)
 
-	-- These entry points are implemented without calling a Lua value. Library
-	-- member calls are likewise safe except for coroutine.yield itself.
+	-- These entry points are implemented without calling a Lua value. The
+	-- coroutine operations below keep a resumable path for overridden members.
 	local safe_identifier_calls = {
 		print=true, type=true, tonumber=true, tostring=true, error=true, assert=true,
 		setmetatable=true, getmetatable=true, rawget=true, rawset=true, rawequal=true,
@@ -3009,10 +3024,10 @@ local function analyze_resumability(ast)
 		infos[fn] = info
 
 		local body = fn[5] and fn[5][2]
-		local function is_yield_member(value)
+		local function coroutine_library_member(value)
 			return value and value[1] == "member_expression" and value[5] and
 				value[5][1] and value[5][1][1] == "identifier" and value[5][1][3] == "coroutine" and
-				value[5][2] and value[5][2][3] == "yield"
+				value[5][2] and value[5][2][3]
 		end
 
 		-- First collect simple aliases. Iterate because `local b = a` may precede
@@ -3027,7 +3042,7 @@ local function analyze_resumability(ast)
 				for index, variable in ipairs(variables and variables[5] or empty_table) do
 					local value = expressions and expressions[5] and expressions[5][index]
 					if variable[1] == "identifier" and value then
-						if is_yield_member(value) then info.aliases[variable[3]] = "yield"
+						if coroutine_library_member(value) == "yield" then info.aliases[variable[3]] = "yield"
 						elseif value[1] == "identifier" then alias_edges[variable[3]] = value[3] end
 					end
 				end
@@ -3037,7 +3052,7 @@ local function analyze_resumability(ast)
 				for index, variable in ipairs(variables and variables[5] or empty_table) do
 					local value = expressions and expressions[5] and expressions[5][index]
 					if variable[1] == "identifier" and value then
-						if is_yield_member(value) then info.aliases[variable[3]] = "yield"
+						if coroutine_library_member(value) == "yield" then info.aliases[variable[3]] = "yield"
 						elseif value[1] == "identifier" then alias_edges[variable[3]] = value[3] end
 					end
 				end
@@ -3062,7 +3077,8 @@ local function analyze_resumability(ast)
 				local callee = node[5] and node[5][1]
 				local target
 				local may_resume = false
-				if is_yield_member(callee) then
+				local member = coroutine_library_member(callee)
+				if member == "yield" or member == "resume" or member == "status" then
 					may_resume = true
 				elseif callee and callee[1] == "identifier" then
 					local name = callee[3]

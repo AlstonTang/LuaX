@@ -1918,6 +1918,8 @@ void LuaTask::resume(const LuaValue* args, size_t n_args) {
 
 const LuaSmallResults* LuaTask::resume_yielded(const LuaValue* args, size_t n_args) {
 	resume(args, n_args);
+	if (handle_ && handle_.promise().has_yielded) [[likely]]
+		return &handle_.promise().yielded_values;
 	return yielded_values();
 }
 
@@ -2040,6 +2042,11 @@ LuaValue LuaCallable::call0(LuaValueVector& out) {
 	out.clear();
 	call(nullptr, 0, out);
 	return out.empty() ? LuaValue() : std::move(out[0]);
+}
+
+LuaValue lua_call1_slow(const LuaValue& callable, const LuaValue& a1) {
+	LuaRetBufGuard guard;
+	return lua_call1(callable, guard.buf, a1);
 }
 
 LuaValue LuaCallable::call1(LuaValueVector& out, const LuaValue& a1) {

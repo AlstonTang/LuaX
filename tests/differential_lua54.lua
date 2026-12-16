@@ -106,6 +106,30 @@ local function nested_cases()
 end
 nested_cases()
 
+local function nested_dispatch_cases()
+    local resume, status = coroutine.resume, coroutine.status
+    local child = coroutine.create(function(value) return value + 2 end)
+    local parent = coroutine.create(function(value)
+        local state = coroutine.status(child) == "suspended"
+        local ok, result = coroutine.resume(child, value)
+        return state, ok, result
+    end)
+
+    coroutine.status = function(thread)
+        coroutine.yield("status override")
+        return status(thread)
+    end
+    coroutine.resume = function(thread, value)
+        coroutine.yield("resume override")
+        return resume(thread, value)
+    end
+    print("CASE", "nested-status-override", resume(parent, 20))
+    print("CASE", "nested-resume-override", resume(parent))
+    print("CASE", "nested-override-return", resume(parent))
+    coroutine.status, coroutine.resume = status, resume
+end
+nested_dispatch_cases()
+
 local function metamethod_cases()
     local meta = {__index = function(_, key)
         coroutine.yield("metamethod-yield")

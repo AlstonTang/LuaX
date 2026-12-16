@@ -19,6 +19,14 @@ for i = 1, 16 do t["k" .. i] = i end
 for i = 1, 8 do t["k" .. i] = nil end
 check(t[9] == 18 and t.k16 == 16, "array/hash transitions")
 
+local sparse = setmetatable({10}, {__index = function(_, key) return key + 1 end})
+local function read_integer_slots(value) return value[1], value[301] end
+local array_value, sparse_value = read_integer_slots(sparse)
+check(array_value == 10 and sparse_value == 302, "literal array read with __index fallback")
+sparse[301] = 33
+array_value, sparse_value = read_integer_slots(sparse)
+check(array_value == 10 and sparse_value == 33, "literal integer read from the hash part")
+
 local function field(row) return row.x end
 local row = { x = 4 }
 check(field(row) == 4, "inline property")
