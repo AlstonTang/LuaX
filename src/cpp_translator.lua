@@ -661,6 +661,13 @@ end)
 -- Expression Handlers
 --------------------------------------------------------------------------------
 
+-- Use the type of the actual C++ local in this scope. Other expressions
+-- may still produce a boxed result even when analysis predicts an integer.
+local function native_integer_index(ctx, node)
+	return node[1] == "integer" or
+		(node[1] == "identifier" and ctx:get_variable_cpp_type(node[3]) == "long long")
+end
+
 register_handler("binary_expression", function(ctx, node, depth)
 	local operator = node[2]
 	
@@ -691,6 +698,18 @@ register_handler("binary_expression", function(ctx, node, depth)
 		ctx:add_statement("}\n")
 		
 		return temp_var
+	end
+
+	-- Fuse a literal comparison with a synchronous array read. The runtime
+	-- can inspect the slot in place because this comparison cannot call Lua.
+	if operator == "==" or operator == "~=" then
+		local access, literal = node[5][1], node[5][2]
+		if access[1] == "string" then access, literal = literal, access end
+		if access[1] == "table_index_expression" and literal[1] == "string" and
+			native_integer_index(ctx, access[5][2]) and not (ctx.async_mode and access:meta().resumable_access) then
+			local test = translate_node(ctx, access, depth + 1, { compare_string = literal[2] })
+			return operator == "~=" and ("(!" .. test .. ")") or test, "bool"
+		end
 	end
 
 	-- A string literal cannot participate in an equality metamethod. Its
@@ -975,7 +994,7 @@ register_handler("member_expression", function(ctx, node, depth)
 	return cache .. ".get(" .. base_code .. ")", "LuaValue"
 end)
 
-register_handler("table_index_expression", function(ctx, node, depth)
+register_handler("table_index_expression", function(ctx, node, depth, opts)
 	local base_node = node[5][1]
 	local index_node = node[5][2]
 	local translated_base = translate_node(ctx, base_node, depth + 1)
@@ -988,11 +1007,17 @@ register_handler("table_index_expression", function(ctx, node, depth)
 		ctx:add_statement("LuaValue " .. temp .. " = get_return_value(" .. ctx:use_ret_buf() .. ", 0);\n")
 		return temp
 	end
-	-- Literal integer subscripts have a fixed key, so a present array slot can be
-	-- read without touching a per-site hash cache.
 	local cache = ctx:get_dynamic_access_cache()
-	local helper = index_node[1] == "integer" and ".get_integer(" or ".get("
-	return cache .. helper .. translated_base .. ", " .. translated_index .. ")"
+	local args = translated_base .. ", " .. translated_index
+	if native_integer_index(ctx, index_node) then
+		if opts.compare_string then
+			return cache .. ".equals_integer_string(" .. args .. ", " .. ctx:get_string_cache(opts.compare_string) .. ")", "bool"
+		elseif opts.condition then
+			return cache .. ".truthy_integer(" .. args .. ")", "bool"
+		end
+		return cache .. ".get_integer(" .. args .. ")"
+	end
+	return cache .. ".get(" .. args .. ")"
 end)
 
 register_handler("expression_list", function(ctx, node, depth)
@@ -1693,9 +1718,14 @@ register_handler("method_call_expression", function(ctx, node, depth, opts)
 	local is_known_local_base = false
 	
 	local base_code = translate_node(ctx, base_node, depth + 1)
-	local base_temp = "_mb" .. ctx:get_unique_id()
-	ctx:add_statement("auto " .. base_temp .. " = " .. base_code .. ";\n")
-	base_code = base_temp
+	-- An immutable local already owns the receiver for the whole call.
+	-- Snapshot expressions and rebindable locals before evaluating arguments.
+	local receiver = base_node[1] == "identifier" and ctx:is_declared(base_node[3])
+	if ctx.async_mode or not receiver or receiver.is_ptr or ctx:is_reassigned(base_node[3]) then
+		local base_temp = "_mb" .. ctx:get_unique_id()
+		ctx:add_statement("auto " .. base_temp .. " = " .. base_code .. ";\n")
+		base_code = base_temp
+	end
 	local args_code, is_vector, num_args = build_args_code(ctx, node, 3, depth, base_code)
 	if ctx.async_mode and node:meta().resumable_call then
 		local callable_temp = ctx:async_member_lookup(base_code, method_name)
@@ -2550,7 +2580,7 @@ register_handler("if_statement", function(ctx, node, depth)
 	for i, clause in ipairs(node[5] or empty_table) do
 		if clause[1] == "if_clause" then
 			ctx:capture_start()
-			local cond, tp = translate_typed_node(ctx, clause[5][1], depth + 1)
+			local cond, tp = translate_typed_node(ctx, clause[5][1], depth + 1, { condition = true })
 			local pre = ctx:capture_end()
 			local body = translate_node(ctx, clause[5][2], depth + 1, { no_braces = true })
 			
@@ -2563,7 +2593,7 @@ register_handler("if_statement", function(ctx, node, depth)
 			end
 		elseif clause[1] == "elseif_clause" then
 			ctx:capture_start()
-			local cond, tp = translate_typed_node(ctx, clause[5][1], depth + 1)
+			local cond, tp = translate_typed_node(ctx, clause[5][1], depth + 1, { condition = true })
 			local pre = ctx:capture_end()
 			local body = translate_node(ctx, clause[5][2], depth + 1, { no_braces = true })
 			
@@ -2591,7 +2621,7 @@ register_handler("while_statement", function(ctx, node, depth)
 	local prev_stmts = ctx:flush_statements()
 	
 	ctx:capture_start()
-	local condition, tp = translate_typed_node(ctx, node[5][1], depth + 1)
+	local condition, tp = translate_typed_node(ctx, node[5][1], depth + 1, { condition = true })
 	local pre_stmts = ctx:capture_end()
 	
 	local body = translate_node(ctx, node[5][2], depth + 1, { no_braces = true })
@@ -2614,7 +2644,7 @@ register_handler("repeat_until_statement", function(ctx, node, depth)
 	local body = translate_node(ctx, block_node, depth + 1, { no_braces = true })
 	
 	ctx:capture_start()
-	local condition, tp = translate_typed_node(ctx, condition_node, depth + 1)
+	local condition, tp = translate_typed_node(ctx, condition_node, depth + 1, { condition = true })
 	local pre_stmts = ctx:capture_end()
 	
 	if pre_stmts ~= "" then

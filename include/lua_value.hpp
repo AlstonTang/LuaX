@@ -172,24 +172,22 @@ public:
     ~LuaValue() { release(); }
 
     LuaValue& operator=(const LuaValue& other) {
-        if (this != &other) {
-            uint64_t old_data = data;
+        if (data != other.data) {
+            auto* old = reference();
             data = other.data;
             retain();
-            // Assign then release to handle self-assignment correctly if we weren't checking it
-            uint64_t temp = data;
-            data = old_data;
-            release();
-            data = temp;
+            if (old) old->release();
         }
         return *this;
     }
     
     LuaValue& operator=(LuaValue&& other) noexcept {
         if (this != &other) {
-            release();
+            // The source may be a slot owned by the outgoing table.
+            auto* old = reference();
             data = other.data;
             other.data = TAG_NIL;
+            if (old) old->release();
         }
         return *this;
     }

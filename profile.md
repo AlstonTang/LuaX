@@ -494,3 +494,53 @@ mode. Times include startup and exit and exclude C++ compilation.
 
 The formatted LuaX and interpreter medians were within 1.4% of each other.
 Lua 5.4 retained the lead on raw output.
+
+## Integer array reads and record fields (2026-12-27)
+
+Compared the preceding memory-optimized build with checked field offsets,
+native integer subscripts and borrowed slots for truth and string tests.
+Each entry is a median of nine alternating runs after one warm-up on the
+machine above. Both builds used their own headers and runtime.
+
+| CPU time for 2,500 passes of `benchmarks/record_access.lua` | Before | After | Reduction |
+|---|---:|---:|---:|
+| Field on successive records | 26.04 ms | 20.08 ms | 22.9% |
+| Array value compared to a literal | 11.81 ms | 8.80 ms | 25.5% |
+| Array truth test | 6.99 ms | 4.08 ms | 41.6% |
+
+The standard five groups at one million iterations and seed 101 changed
+little overall. Tables and mixed work took 0.2% longer, methods 0.5%,
+calls 1.7% and metatables 2.0%. The fixture above isolates the operations
+that benefited.
+
+Self-transpilation wall times on the same source tree, excluding compilation,
+were 176.04 to 178.31 ms formatted and 165.79 to 158.80 ms raw. Lua 5.4
+took 178.90 and 149.82 ms respectively. The updated compiler and Lua 5.4
+produced byte-identical output in both modes. The older compiler emitted
+different C++ because it predates these code generation changes.
+
+## Method receivers and value assignment (2026-12-27)
+
+The next build borrows stable local method receivers in synchronous code
+and skips reference-count changes on copies with identical bits. Moves
+extract the source before releasing the previous owner. Measurements use
+the same nine-run protocol as above, comparing with the immediately
+preceding build. CPU times use 1,000,000 iterations and seed 101.
+
+| Workload | Before (ms) | After (ms) | Time change |
+|---|---:|---:|---:|
+| Calls | 17.21 | 18.03 | +4.8% |
+| Tables | 11.03 | 11.45 | +3.9% |
+| Methods | 14.88 | 13.76 | −7.6% |
+| Metatables | 22.21 | 21.52 | −3.1% |
+| Mixed | 117.67 | 110.46 | −6.1% |
+| Closures | 7.85 | 6.47 | −17.6% |
+| Allocations | 68.97 | 66.72 | −3.3% |
+| Multiple returns | 19.37 | 18.26 | −5.7% |
+
+Self-transpilation changed little between compiled builds. Formatted wall
+time went from 176.30 to 175.14 ms and raw from 161.73 to 160.80 ms.
+Lua 5.4 measured 185.50 and 148.84 ms in this run. The formatted interpreter
+time varied across runs. Both modes produced byte-identical output between
+the new build and Lua 5.4. Peak RSS remained higher for LuaX at 41.0 versus
+26.6 MiB formatted and 38.6 versus 25.0 MiB raw.

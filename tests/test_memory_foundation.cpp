@@ -32,6 +32,20 @@ int main() {
 	assert(lua_equals(LuaValue(false), false));
 	assert(!lua_equals(LuaValue(false), 0LL));
 
+	// Replacing the only owner with a value from one of its own slots
+	// must extract the value before destroying the table and its storage.
+	{
+		LuaValue owner = LuaObject::create();
+		auto* table = owner.get<LuaObject*>();
+		table->set("child", LuaValue(LuaObject::create()));
+		auto* child = table->find_prop("child");
+		auto* expected = child->get<LuaObject*>();
+		owner = std::move(*child);
+		assert(owner.get<LuaObject*>() == expected);
+		assert(expected->get_ref_count() == 1);
+	}
+	assert_full_collection(baseline);
+
 	// Slot caches get a unique identity only after observing a table layout.
 	{
 		LuaValue first = LuaObject::create();

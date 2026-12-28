@@ -27,6 +27,40 @@ sparse[301] = 33
 array_value, sparse_value = read_integer_slots(sparse)
 check(array_value == 10 and sparse_value == 33, "literal integer read from the hash part")
 
+-- A predicted field offset must be rechecked for every new receiver.
+local function read_record(row) return row.label end
+local first_record = { x = 1, y = 2, label = "last" }
+local other_record = { label = "first", x = 2, y = 3 }
+local fallback_record = setmetatable({ x = 1 }, { __index = { label = "inherited" } })
+for pass = 1, 3 do
+    check(read_record(first_record) == "last", "record offset")
+    check(read_record({ x = 0, y = 0, label = "next" }) == "next", "same offset on another record")
+    check(read_record(other_record) == "first", "reordered record")
+    check(read_record(fallback_record) == "inherited", "inherited field after offset hit")
+    check(read_record({ label = false }) == false, "inline field after inherited slot")
+end
+first_record.label = nil
+check(read_record(first_record) == nil, "deleted predicted field")
+for i = 1, 16 do other_record["extra" .. i] = i end
+check(read_record(other_record) == "first", "predicted field promoted to hash")
+
+-- Only non-reentrant tests may inspect an array value without owning it.
+local tags = { "item", string.sub("xitem", 2), false, 0 }
+local hits = 0
+for i = 1, 5 do
+    if tags[i] then hits = hits + 1 end
+    check((tags[i] == "item") == (i <= 2), "integer slot string comparison")
+    check(("item" ~= tags[i]) == (i > 2), "reversed comparison")
+end
+check(hits == 3, "truth of false, nil, zero and owned strings")
+local fill = setmetatable({}, { __index = function(row, index)
+    rawset(row, index, "changed")
+    return "initial"
+end })
+check(fill[1] == "initial" and fill[1] ~= "initial", "mutating __index on comparison")
+if fill[2] then hits = hits + 1 end
+check(hits == 4 and fill[2] == "changed", "mutating __index on truth test")
+
 local function read_key(obj, key) return obj[key] end
 local function write_key(obj, key, value) obj[key] = value end
 local keyed = {}
@@ -141,6 +175,19 @@ local methods = { value = 2, add = function(self, n) return self.value + n end }
 check(methods:add(3) == 5, "method lookup")
 methods.add = function(self, n) return self.value * n end
 check(methods:add(3) == 6, "mutated method")
+
+-- The original receiver must survive argument evaluation if it can change.
+local function make_receiver(n)
+    return { n = n, plus = function(self, x) return self.n + x end }
+end
+local original_receiver = make_receiver(4)
+local replacement_receiver = make_receiver(10)
+local function replace_receiver()
+    original_receiver = replacement_receiver
+    return 1
+end
+check(original_receiver:plus(replace_receiver()) == 5, "receiver before argument side effects")
+check(make_receiver(7):plus(2) == 9, "temporary receiver stays alive")
 
 -- Array loads keep these operands boxed across integer, float and mixed pairs.
 local nums = {-7, 3, 2.5, -0.5, -140737488355328, 140737488355327}

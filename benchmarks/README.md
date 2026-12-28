@@ -157,3 +157,22 @@ for mode in pairs grow cycle; do
     /usr/bin/time -f '%M KiB' "$work/tables" 120000 "$mode"
 done
 ```
+
+## Record and array access
+
+`record_access.lua` visits 1,024 rows per pass. The `fields` case reads a
+named field on a different record each iteration. The `tags` case compares
+an array element with a string literal. The `array` case checks the truth
+of each row. Timings use CPU seconds and exclude setup and the checksum
+assertion. Run each compiler in a separate directory with matching headers
+and runtime, then alternate executions when comparing medians.
+
+```bash
+mkdir -p .luax-cache/tmp
+work=$(mktemp -d "$PWD/.luax-cache/tmp/records.XXXXXX")
+./build/luax benchmarks/record_access.lua -k -b "$work/build" -o "$work/records"
+for mode in fields tags array; do
+    "$work/records" 2500 "$mode"
+    lua5.4 benchmarks/record_access.lua 2500 "$mode"
+done
+```

@@ -773,8 +773,25 @@ const LuaValue* LuaMemberCache::cache_own_slot(LuaObject* base, LuaValue* slot) 
 	return slot;
 }
 
+LuaValue* LuaMemberCache::find_own(LuaObject* base) {
+	if (base->properties) return base->find_prop(key);
+	auto& fields = base->small_props;
+	auto& field_offset = owner_version_or_offset;
+	const auto count = fields.size();
+	auto* data = fields.data();
+	if (field_offset < count && data[field_offset].first.raw_data() == key.raw_data())
+		return &data[field_offset].second;
+	for (std::size_t i = 0; i < count; ++i) {
+		if (data[i].first.raw_data() == key.raw_data()) {
+			if (!data[i].second.is_nil()) field_offset = i;
+			return &data[i].second;
+		}
+	}
+	return nullptr;
+}
+
 const LuaValue* LuaMemberCache::own_slot_slow(LuaObject* base) {
-	return base ? cache_own_slot(base, base->find_prop(key)) : nullptr;
+	return base ? cache_own_slot(base, find_own(base)) : nullptr;
 }
 
 LuaValue LuaMemberCache::get_slow(LuaObject* base) {
@@ -791,7 +808,7 @@ LuaValue LuaMemberCache::get_slow(LuaObject* base) {
 	value_owner = nullptr;
 	if (!base) return LuaValue();
 
-	LuaValue* own = base->find_prop(key);
+	LuaValue* own = find_own(base);
 	if (const auto* slot = cache_own_slot(base, own)) return *slot;
 	if (own || !base->metatable) return LuaValue();
 	const LuaValue index = base->get_metamethod(LuaObject::Metamethod::Index);
@@ -813,7 +830,7 @@ LuaValue LuaMemberCache::get_slow(LuaObject* base) {
 	object = base;
 	value = inherited;
 	value_owner = target;
-	value_owner_version = target->cache_layout_version();
+	owner_version_or_offset = target->cache_layout_version();
 	object_version = base->cache_layout_version();
 	metatable = base->metatable;
 	metatable_version = metatable->semantic_version;
@@ -830,7 +847,7 @@ void LuaMemberCache::set_slow(LuaObject* base, const LuaValue& new_value) {
 	value_owner = nullptr;
 	if (!base) return;
 	base->set_item(key, new_value);
-	(void)cache_own_slot(base, base->find_prop(key));
+	(void)cache_own_slot(base, find_own(base));
 }
 
 LuaValue LuaAccessCache::get_slow(LuaObject* base, const LuaValue& lookup_key) {

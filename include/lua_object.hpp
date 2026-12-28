@@ -1005,7 +1005,9 @@ struct LuaMemberCache {
 	LuaValue* value{nullptr};
 	uint64_t object_version{0};
 	LuaObject* value_owner{nullptr};
-	uint64_t value_owner_version{0};
+	// Inherited slots need the owner's version. Own slots can reuse this
+	// word for a checked field offset when the next receiver is different.
+	uint64_t owner_version_or_offset{0};
 	LuaObject* metatable{nullptr};
 	uint64_t metatable_version{0};
 
@@ -1050,13 +1052,16 @@ struct LuaMemberCache {
 			(value_owner == base ||
 				(value_owner && base->metatable == metatable &&
 				 metatable->semantic_version == metatable_version &&
-				 value_owner->layout_version == value_owner_version))) [[likely]] {
+				 value_owner->layout_version == owner_version_or_offset))) [[likely]] {
 			return *value;
 		}
 		return get_slow(base);
 	}
 
 private:
+	// Across different instances only the offset is reusable. Validate the
+	// interned key on the new table before using the slot.
+	LuaValue* find_own(LuaObject* base);
 	const LuaValue* cache_own_slot(LuaObject* base, LuaValue* slot);
 };
 
@@ -1086,6 +1091,10 @@ struct LuaAccessCache {
 			return get_integer(reinterpret_cast<LuaObject*>(raw & PAYLOAD_MASK), index);
 		return lua_get_member(base, LuaValue(index));
 	}
+	template<class Base>
+	LUAX_FORCE_INLINE bool truthy_integer(const Base& base, long long index);
+	template<class Base>
+	LUAX_FORCE_INLINE bool equals_integer_string(const Base& base, long long index, const LuaValue& literal);
 	LUAX_FORCE_INLINE LuaValue get(LuaObject* base, const LuaValue& lookup_key) {
 		if (matches(base) && key_matches(lookup_key)) [[likely]]
 			return *value;
@@ -1118,6 +1127,22 @@ struct LuaAccessCache {
 	}
 
 private:
+	// Borrow only for non-reentrant tests. A miss can invoke __index, so
+	// the caller must use the ordinary owning getter in that case.
+	static const LuaValue* present_integer(LuaObject* base, long long index) {
+		const auto offset = static_cast<uint64_t>(index) - 1;
+		if (base && offset < base->array_part.size()) {
+			const auto& slot = base->array_part[offset];
+			if (!slot.is_nil()) return &slot;
+		}
+		return nullptr;
+	}
+	static const LuaValue* present_integer(const LuaValue& base, long long index) {
+		const auto raw = base.raw_data();
+		if ((raw & TAG_MASK) != TAG_OBJECT) return nullptr;
+		return present_integer(reinterpret_cast<LuaObject*>(raw & PAYLOAD_MASK), index);
+	}
+
 	// The slow paths publish initialized only after finding a non-null own
 	// slot on a non-null table. Check its version before touching the slot.
 	LUAX_FORCE_INLINE bool matches(LuaObject* base) const {
@@ -1703,6 +1728,19 @@ inline bool lua_equals_interned_string(const LuaValue& value, const LuaValue& li
 	if ((raw & TAG_MASK) != TAG_STRING) return false;
 	if (raw & 1ULL) return raw == literal.raw_data();
 	return value.get<std::string_view>() == literal.get<std::string_view>();
+}
+
+template<class Base>
+LUAX_FORCE_INLINE bool LuaAccessCache::truthy_integer(const Base& base, long long index) {
+	if (auto* slot = present_integer(base, index)) return is_lua_truthy(*slot);
+	return is_lua_truthy(get_integer(base, index));
+}
+
+template<class Base>
+LUAX_FORCE_INLINE bool LuaAccessCache::equals_integer_string(
+	const Base& base, long long index, const LuaValue& literal) {
+	if (auto* slot = present_integer(base, index)) return lua_equals_interned_string(*slot, literal);
+	return lua_equals_interned_string(get_integer(base, index), literal);
 }
 
 // Optimized String View Overloads
