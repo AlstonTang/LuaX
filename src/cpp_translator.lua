@@ -2157,6 +2157,12 @@ local function translate_function_body(ctx, node, depth, native_signature, stack
 				closure_scope[name] = mapped
 				environment_index = environment_index + 1
 			else
+				-- A direct-only closure cannot outlive its enclosing scope. Borrow
+				-- boxed locals to avoid a retain/release and cycle candidate.
+				if stack_capture and declaration.cpp_type == "LuaValue" and
+					cpp_name == sanitize_cpp_identifier(name) then
+					initial = "std::ref(" .. cpp_name .. ")"
+				end
 				initializers[#initializers + 1] = initial
 				local mapped = copy_declaration_info(declaration)
 				local access = capture_access(environment_index)
@@ -3182,7 +3188,9 @@ local function analyze_overrides(ast, ctx)
 	local var_types = {}
 	local table_field_types = {}
 	local table_field_slots = {}
-	local stable_tables = {}
+	-- Record exclusions even for names whose declaration comes later in the tree.
+	local unstable_tables = {}
+	local escaped_tables = {}
 	local call_result_assignments = {}
 	local unknown_value_assignments = {}
 	ctx.string_counts = {}
@@ -3308,7 +3316,23 @@ local function analyze_overrides(ast, ctx)
 		table.insert(call_types[callee[3]], observed)
 	end
 
-	local function scan(node, current_var_types)
+	local function mark_table_use(item, keep_direct)
+		if item and item[1] == "identifier" then
+			unstable_tables[item[3]] = true
+			if not keep_direct then escaped_tables[item[3]] = true end
+		end
+	end
+
+	local function mark_assignment(item)
+		if item[1] == "identifier" then
+			mark_table_use(item, false)
+		elseif item[5] then
+			-- Writing or reading a field invalidates slot assumptions only.
+			mark_table_use(item[5][1], true)
+		end
+	end
+
+	local function scan(node, current_var_types, escapes)
 		if not node or type(node) ~= "table" then return end
 		
 		local tag = node[1]
@@ -3318,6 +3342,7 @@ local function analyze_overrides(ast, ctx)
 		
 		elseif tag == "identifier" then
 			local name = node[3]
+			if escapes then mark_table_use(node, false) end
 			if not (name == "true" or name == "false" or name == "nil") then
 				ctx.string_counts[name] = (ctx.string_counts[name] or 0) + 1
 			end
@@ -3352,7 +3377,6 @@ local function analyze_overrides(ast, ctx)
 				current_var_types[name] = var_types[name]
 				if init and init[1] == "table_constructor" then
 					table_field_types[name] = table_field_types[name] or {}
-					stable_tables[name] = true
 					local property_slot = 0
 					local fields = init:get_all_children_of_type("table_field")
 					for _, field in ipairs(fields) do
@@ -3375,10 +3399,12 @@ local function analyze_overrides(ast, ctx)
 			local var_list = node[5][1][5]
 			local expr_list = node[5][2][5]
 			for _, expr in ipairs(expr_list) do
+				mark_assignment(expr)
 				record_call(expr, current_var_types)
 				mark_if_escaping(expr)
 			end
 			for i, var_node in ipairs(var_list) do
+				mark_assignment(var_node)
 				if var_node[1] == "member_expression" then
 					local base = var_node[5] and var_node[5][1]
 					local member = var_node[5] and var_node[5][2]
@@ -3424,11 +3450,16 @@ local function analyze_overrides(ast, ctx)
 
 		-- Escape: call arguments (not callee) that are local function identifiers
 		if tag == "call_expression" and node[5] then
+			local callee = node[5][1]
+			local keep_direct = callee[1] == "identifier" and
+				(callee[3] == "setmetatable" or callee[3] == "rawget" or callee[3] == "rawset")
 			for i = 2, #node[5] do
+				mark_table_use(node[5][i], keep_direct)
 				mark_if_escaping(node[5][i])
 			end
 		end
 		if tag == "method_call_expression" and node[5] then
+			mark_table_use(node[5][1], false)
 			for i = 3, #node[5] do
 				mark_if_escaping(node[5][i])
 			end
@@ -3452,84 +3483,24 @@ local function analyze_overrides(ast, ctx)
 
 		local children = node[5]
 		if children then
-			for i = 1, #children do 
-				scan(children[i], current_var_types) 
+			-- All identifiers in these subtrees can refer to escaping tables.
+			local child_escapes = escapes or tag == "function_declaration" or
+				tag == "function_expression" or tag == "method_declaration" or
+				tag == "return_statement" or tag == "table_field"
+			for i = 1, #children do
+				scan(children[i], current_var_types, child_escapes)
 			end
 		end
 	end
-	
-	scan(ast, {})
 
-	local function mark_table_escapes(node, function_depth)
-		if not node or type(node) ~= "table" then return end
-		local tag = node[1]
-		local next_depth = function_depth
-		if tag == "function_declaration" or tag == "function_expression" or tag == "method_declaration" then next_depth = next_depth + 1 end
+	scan(ast, {}, false)
 
-		if next_depth > 0 and tag == "identifier" and stable_tables[node[3]] ~= nil then stable_tables[node[3]] = false end
-		if tag == "call_expression" then
-			for i = 2, #(node[5] or empty_table) do
-				local arg = node[5][i]
-				if arg[1] == "identifier" and stable_tables[arg[3]] ~= nil then stable_tables[arg[3]] = false end
-			end
-		elseif tag == "method_call_expression" then
-			local base = node[5] and node[5][1]
-			if base and base[1] == "identifier" and stable_tables[base[3]] ~= nil then stable_tables[base[3]] = false end
-		elseif tag == "return_statement" or tag == "table_field" then
-			local function mark_identifiers(n)
-				if not n or type(n) ~= "table" then return end
-				if n[1] == "identifier" and stable_tables[n[3]] ~= nil then stable_tables[n[3]] = false end
-				for _, c in ipairs(n[5] or empty_table) do mark_identifiers(c) end
-			end
-			mark_identifiers(node)
-		elseif tag == "assignment" then
-			for _, side in ipairs(node[5] or empty_table) do
-				for _, item in ipairs(side[5] or empty_table) do
-					local base = item[1] == "identifier" and item or (item[5] and item[5][1])
-					if base and base[1] == "identifier" and stable_tables[base[3]] ~= nil then stable_tables[base[3]] = false end
-				end
-			end
-		end
-		for _, child in ipairs(node[5] or empty_table) do mark_table_escapes(child, next_depth) end
-	end
-	mark_table_escapes(ast, 0)
-
+	local stable_tables = {}
 	local direct_tables = {}
-	for name, _ in pairs(table_field_types) do direct_tables[name] = true end
-	local function mark_direct_table_escapes(node, function_depth)
-		if not node or type(node) ~= "table" then return end
-		local tag = node[1]
-		local next_depth = function_depth
-		if tag == "function_declaration" or tag == "function_expression" or tag == "method_declaration" then next_depth = next_depth + 1 end
-		local function mark_identifier(n)
-			if n and n[1] == "identifier" and direct_tables[n[3]] ~= nil then direct_tables[n[3]] = false end
-		end
-		if next_depth > 0 and tag == "identifier" then mark_identifier(node) end
-		if tag == "call_expression" then
-			local callee = node[5] and node[5][1]
-			local safe_table_call = callee and callee[1] == "identifier" and
-				(callee[3] == "setmetatable" or callee[3] == "rawget" or callee[3] == "rawset")
-			if not safe_table_call then
-				for i = 2, #(node[5] or empty_table) do mark_identifier(node[5][i]) end
-			end
-		elseif tag == "method_call_expression" then
-			mark_identifier(node[5] and node[5][1])
-		elseif tag == "return_statement" or tag == "table_field" then
-			local function walk(n)
-				if not n or type(n) ~= "table" then return end
-				mark_identifier(n)
-				for _, child in ipairs(n[5] or empty_table) do walk(child) end
-			end
-			walk(node)
-		elseif tag == "assignment" then
-			local vars = node[5] and node[5][1] and node[5][1][5] or {}
-			local exprs = node[5] and node[5][2] and node[5][2][5] or {}
-			for _, var in ipairs(vars) do if var[1] == "identifier" then mark_identifier(var) end end
-			for _, expr in ipairs(exprs) do mark_identifier(expr) end
-		end
-		for _, child in ipairs(node[5] or empty_table) do mark_direct_table_escapes(child, next_depth) end
+	for name in pairs(table_field_types) do
+		stable_tables[name] = not unstable_tables[name]
+		direct_tables[name] = not escaped_tables[name]
 	end
-	mark_direct_table_escapes(ast, 0)
 
 	-- Build non_escaping_functions: local functions that don't escape and aren't self-recursive
 	local non_escaping_functions = {}

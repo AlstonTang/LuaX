@@ -42,7 +42,17 @@ int main() {
 	void* over_aligned = LuaObjectPool::allocate(64, 128);
 	assert(LuaObjectPool::is_fallback_allocation(over_aligned));
 	assert(reinterpret_cast<std::uintptr_t>(over_aligned) % 128 == 0);
-	LuaObjectPool::deallocate(over_aligned, 64, 128);
+	// Deallocation must recover the alignment even for an unsized free.
+	static_cast<unsigned char*>(over_aligned)[63] = 1;
+	LuaObjectPool::deallocate(over_aligned);
+
+	bool rejected_overflow = false;
+	try {
+		(void)LuaObjectPool::allocate(SIZE_MAX, 128);
+	} catch (const std::bad_alloc&) {
+		rejected_overflow = true;
+	}
+	assert(rejected_overflow);
 
 	bool foreign_fallback = false;
 	std::thread foreign([&] {

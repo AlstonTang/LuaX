@@ -48,6 +48,10 @@ struct LuaGCState {
 	bool running{true};
 	bool collecting{false};
 
+	static std::size_t registry_index(const LuaRefCounted* object) noexcept {
+		return object->gc_registry_index_;
+	}
+
 	void buffer(LuaRefCounted* object) {
 		if (object->gc_is_buffered()) return;
 		const auto index = candidates.size();
@@ -84,18 +88,9 @@ LuaGCState& gc_state() {
 	return state;
 }
 
-std::size_t collect_nodes(const std::vector<LuaRefCounted*>& nodes) {
+template <typename Lookup>
+std::size_t collect_nodes(const std::vector<LuaRefCounted*>& nodes, Lookup index_of) {
 	if (nodes.empty()) return 0;
-
-	// All lookup entries die together. Small incremental collections can use
-	// stack storage, while full collections allocate the entries in batches.
-	alignas(std::max_align_t) std::byte lookup_storage[4096];
-	std::pmr::monotonic_buffer_resource lookup_memory(lookup_storage, sizeof(lookup_storage));
-	std::pmr::unordered_map<LuaRefCounted*, std::size_t> indices(&lookup_memory);
-	indices.reserve(nodes.size());
-	for (std::size_t index = 0; index < nodes.size(); ++index) {
-		indices.emplace(nodes[index], index);
-	}
 
 	struct NodeInfo {
 		std::size_t edge_end{0};
@@ -106,18 +101,18 @@ std::size_t collect_nodes(const std::vector<LuaRefCounted*>& nodes) {
 	std::vector<std::size_t> edges;
 	edges.reserve(nodes.size());
 	struct TraceContext {
-		const decltype(indices)& index_by_node;
+		const Lookup& index_of;
 		std::vector<std::size_t>& edges;
 		std::vector<NodeInfo>& info;
-	} context{indices, edges, info};
+	} context{index_of, edges, info};
 	for (std::size_t source = 0; source < nodes.size(); ++source) {
 		nodes[source]->gc_trace([](LuaRefCounted* target, void* opaque) {
 			if (!target) return;
 			auto& context = *static_cast<TraceContext*>(opaque);
-			const auto found = context.index_by_node.find(target);
-			if (found == context.index_by_node.end()) return;
-			context.edges.push_back(found->second);
-			++context.info[found->second].incoming;
+			const auto index = context.index_of(target);
+			if (index >= context.info.size()) return;
+			context.edges.push_back(index);
+			++context.info[index].incoming;
 		}, &context);
 		info[source].edge_end = edges.size();
 	}
@@ -244,7 +239,12 @@ std::size_t luax_gc_collect() {
 
 	std::size_t collected = 0;
 	try {
-		collected = collect_nodes(nodes);
+		// Full snapshots retain registry order. Validate identity before
+		// following an edge, including edges to unregistered objects.
+		collected = collect_nodes(nodes, [&nodes](LuaRefCounted* target) {
+			const auto index = LuaGCState::registry_index(target);
+			return index < nodes.size() && nodes[index] == target ? index : nodes.size();
+		});
 	} catch (...) {
 		std::lock_guard<std::mutex> lock(state.mutex);
 		state.collecting = false;
@@ -260,39 +260,41 @@ std::size_t luax_gc_collect() {
 std::size_t luax_gc_step(std::size_t budget) {
 	if (budget == 0) return 0;
 	auto& state = gc_state();
-	std::vector<LuaRefCounted*> seeds;
+	std::vector<LuaRefCounted*> nodes;
 	{
 		std::lock_guard<std::mutex> lock(state.mutex);
 		if (!state.running || state.collecting || state.candidates.empty()) return 0;
 		const auto count = std::min(budget, state.candidates.size());
-		seeds.assign(state.candidates.begin(), state.candidates.begin() + count);
+		nodes.assign(state.candidates.begin(), state.candidates.begin() + count);
 		state.collecting = true;
-		for (auto* seed : seeds) state.unbuffer(seed);
-	}
-
-	std::vector<LuaRefCounted*> nodes;
-	std::unordered_set<LuaRefCounted*> seen;
-	nodes.reserve(budget);
-	for (auto* seed : seeds) {
-		if (seen.insert(seed).second) nodes.push_back(seed);
-	}
-	for (std::size_t cursor = 0; cursor < nodes.size() && nodes.size() < budget; ++cursor) {
-		struct StepContext {
-			std::unordered_set<LuaRefCounted*>* seen;
-			std::vector<LuaRefCounted*>* nodes;
-			std::size_t budget;
-		} context{&seen, &nodes, budget};
-		nodes[cursor]->gc_trace([](LuaRefCounted* target, void* opaque) {
-			auto& context = *static_cast<StepContext*>(opaque);
-			if (!target || context.nodes->size() >= context.budget ||
-				!target->gc_is_registered()) return;
-			if (context.seen->insert(target).second) context.nodes->push_back(target);
-		}, &context);
+		for (auto* seed : nodes) state.unbuffer(seed);
 	}
 
 	std::size_t collected = 0;
 	try {
-		collected = collect_nodes(nodes);
+		// Reuse the discovery map for trial deletion. Give small collections
+		// a stack buffer and allow larger maps to spill to the heap.
+		alignas(std::max_align_t) std::byte storage[4096];
+		std::pmr::monotonic_buffer_resource memory(storage, sizeof(storage));
+		std::pmr::unordered_map<LuaRefCounted*, std::size_t> indices(&memory);
+		indices.reserve(nodes.size());
+		for (std::size_t i = 0; i < nodes.size(); ++i) indices.emplace(nodes[i], i);
+		struct StepContext {
+			decltype(indices)& seen;
+			std::vector<LuaRefCounted*>& nodes;
+			std::size_t budget;
+		} context{indices, nodes, budget};
+		for (std::size_t cursor = 0; cursor < nodes.size() && nodes.size() < budget; ++cursor) {
+			nodes[cursor]->gc_trace([](LuaRefCounted* target, void* opaque) {
+				auto& ctx = *static_cast<StepContext*>(opaque);
+				if (!target || ctx.nodes.size() >= ctx.budget || !target->gc_is_registered()) return;
+				if (ctx.seen.try_emplace(target, ctx.nodes.size()).second) ctx.nodes.push_back(target);
+			}, &context);
+		}
+		collected = collect_nodes(nodes, [&](LuaRefCounted* target) {
+			const auto found = indices.find(target);
+			return found == indices.end() ? nodes.size() : found->second;
+		});
 	} catch (...) {
 		std::lock_guard<std::mutex> lock(state.mutex);
 		state.collecting = false;
@@ -614,7 +616,9 @@ void LuaTableArray::reserve(size_t count) {
 }
 
 void LuaTableArray::grow(size_t count) {
-	if (count > capacity()) reserve(std::max(count, size_ * 2));
+	// The smallest pool bucket already pays for four values.
+	constexpr size_t minimum = LuaObjectPool::BUCKET_SIZES[0] / sizeof(LuaValue);
+	if (count > capacity()) reserve(std::max({count, size_ * 2, minimum}));
 }
 
 void LuaTableArray::initialize(std::initializer_list<LuaValue> values) {
@@ -678,14 +682,16 @@ const LuaValue& LuaObject::get_single_char(unsigned char c) {
 }
 
 LuaObject* LuaObject::create() {
-	return new LuaObject();
+	// Reserve the tail explicitly so fallback allocations also have space.
+	constexpr InlineArray small{2};
+	return new (small) LuaObject(small);
 }
 
 LuaObject* LuaObject::create_array(size_t capacity) {
+	if (capacity <= 2) return create();
 	constexpr InlineArray inline_array{8};
-	if (capacity == 0) return create();
 	if (capacity <= inline_array.capacity) return new (inline_array) LuaObject(inline_array);
-	std::unique_ptr<LuaObject> table(create());
+	std::unique_ptr<LuaObject> table(new LuaObject());
 	table->array_part.reserve(capacity);
 	return table.release();
 }
@@ -696,10 +702,13 @@ LuaObject* LuaObject::create(
 	LuaObject* mt) {
 	if (arr.size() == 0 && props.size() == 0 && !mt) return create();
 	std::unique_ptr<LuaObject> obj(create_array(arr.size()));
-	if (props.size() > SMALL_TABLE_THRESHOLD) {
+	if (props.size() == 1) {
+		const auto& p = *props.begin();
+		obj->small_props.push_back({intern_key(p.first), p.second});
+	} else if (props.size() > SMALL_TABLE_THRESHOLD) {
 		obj->properties = std::make_unique<PropMap>();
 		for (const auto& p : props) (*obj->properties)[intern_key(p.first)] = p.second;
-	} else {
+	} else if (props.size() != 0) {
 		obj->small_props.reserve(props.size());
 		for (const auto& p : props) obj->small_props.push_back({intern_key(p.first), p.second});
 	}
@@ -849,6 +858,9 @@ void LuaAccessCache::set_slow(LuaObject* base, const LuaValue& lookup_key, const
 	value = nullptr;
 	if (!base) return;
 	base->set_item(lookup_key, new_value);
+	// Array slots move during growth and are always addressed by index.
+	// Avoid looking up a hash entry after appending to the array.
+	if (find_array_slot(*base, lookup_key)) return;
 	LuaValue* own = base->find_prop(lookup_key);
 	if (own && !own->is_nil()) {
 		key = lookup_key;

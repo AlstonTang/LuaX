@@ -1,67 +1,87 @@
 ---
 name: updating_luax
-description: Helps describe best practices for updating LuaX.
+description: Use when changing, debugging, testing, or benchmarking LuaX, its Lua 5.4 to C++20 transpiler, generated programs, runtime, standard library, or C module support.
 ---
 
 # Updating LuaX
-The following document helps support your development experience and helps to reduce common pain points.
 
-## Directories
-LuaX is roughly structured as follows:
-- src (Transpiler files)
-- lib (LuaX Standard Library Implementation)
-- include (LuaX Standard Library Headers)
-- tests (Test files)
+Run commands from the repository root. Check `git status --short` and inspect the affected source and tests. Preserve unrelated edits. Use `lua5.4 src/luax.lua --help` for current flags.
 
-Keep in mind it may be useful every now and then to check the file structure to get a more concrete picture.
+## Choose the layer
 
-## Planning
-Prior to implementation of what the user requests, you should analyze the file structure, contents (as needed), and try and reason through what's going on. You may already be doing this, but I would like to emphasize that it is especially important to have a well-thoughout plan for such a complex codebase like LuaX.
+| Task | Start here |
+|---|---|
+| CLI, dependencies, incremental generation, generated CMake | `src/luax.lua` |
+| Lexing, parsing, AST structure | `src/tokenizer.lua`, `src/translator.lua`, `src/node.lua` |
+| Type inference, closures, coroutine lowering, emitted C++ | `src/cpp_translator.lua` |
+| Generated C++ formatting | `src/formatter.lua` |
+| Values, calls, tables, memory and coroutines | `include/lua_value.hpp`, `include/lua_object.hpp`, runtime code in `lib/` |
+| Standard library and Lua 5.4 C API | Library files under `include/` and `lib/`, `lib/lua_capi.cpp`, `tooling/lua54.map` |
+| Runtime build and ABI | Root `CMakeLists.txt`, `pkgconfig/`, generated project settings in `src/luax.lua` |
 
-## Editing
-When editing LuaX, there is usually three main categories:
-1. LuaX terminal script
-2. The transpiler itself
-3. The LuaX Standard Library
+For a general speed request, prioritize faster **compiled user programs**. Capture a baseline before editing. Inspect the generated C++ for a representative Lua workload, then trace the costly operations into code generation or the C++ runtime. Faster self-transpilation alone establishes only a compiler improvement.
 
-Usually, depending on task, you'll find yourself doing one of these three, but more often than not you may need to performtasks outside of the primary category. This is normal and okay.
+## Build and inspect
 
-### LuaX terminal script
-This file is located at src/luax.lua. Usually, this script deals with console input and console output.
-- There may be some profiling print statements spread across src.
+Use Lua 5.4, a C++20 compiler, CMake, and Python 3 for the test tools. This checkout uses `/usr/lib/LuaX/` as its runtime root in `src/luax.lua`. Check generated include and library paths when comparing checkouts.
 
-### The transpiler itself
-When editing the transpiler, there are a few things to keep in mind:
-1. Try not to microoptimize (e.g. aggresive and very long local declarations). This isn't very helpful (although some parts of the codebase may do this, it is not recommended to do so for future work), and causes a lot of bloat.
-2. The C++ code generator should respect the interfaces outlined within the lib and include directories.
-	- This doesn't mean that your code
+Run these commands in one Bash session for a clean self-build that preserves any existing `build/`. Recreate `work` after changing the generator. The incremental check can reuse stale C++ when only the compiler or formatting flags change.
 
-### The LuaX Standard Library
-When editing the standard library, keep in mind the following:
-1. Efficiency. Try to make your code as concise as possible. Although it may not be the most performant, readable code is often easier to maintain and actually can be more performant in the long run
-2. LuaX uses the C++20 standard.
-3. Methods often have a very similar function structure. This could mean that you could run a find and replace mechanism to help accelerate development instead of manually editing one file at a time (do be mindful of certain edge-cases).
+```bash
+mkdir -p .luax-cache/tmp
+export TMPDIR="$PWD/.luax-cache/tmp"
+work=$(mktemp -d "$TMPDIR/luax.XXXXXX")
+compiler="$work/self/luax"
+lua5.4 src/luax.lua -t src/luax.lua -b "$work/self" -o "$compiler"
+cmake -S "$work/self" -B "$work/self"
+cmake --build "$work/self" -j4
+```
 
-## Testing
-Once your changes are made, here is the easiest way to test those changes:
-1. Write a test (optional). This depends on task scope, so you may not need to even write a test.
-2. Self-transpile the transpiler and compile it. Internally, it uses CMake, but usually you should run clean_compile_self.sh to minimize any potential mishaps in command execution.
-3. Using the compiled transpiler, transpile what it is you need to test. Sometimes, it may be a test within the tests directory. Other times, it may be the transpiler itself.
-	- When transpiling the transpiler using the natively compiled transpiler, run `./build/luax -t src/luax.lua -b build_native -o build_native/luax`. Note that if explicitly testing single-threaded performance, add the `-s` flag. Otherwise, leave it as is.
-4. Fix any errors
+If `build/` is disposable, `./clean_compile_self.sh` deletes and recreates it. To use that build, keep the workspace setup above and set `compiler=./build/luax`.
 
-You should be testing often (if changes are independent of each other). The only time testing may be done as a unit is if changes depend on each other (e.g. New design iteration means that changes are needed both within the transpiler and the standard library).
+Use the native compiler to generate itself and compile a focused fixture. Substitute the relevant test as needed.
 
-### Debugging
-Sometimes, it may be very tempting to run a full-on gdb. This can clutter your context. Instead, here's a suggestion on how to debug errors:
-1. Determine whether it's a formatting error or a logical error by looking at the most recent changes.
-2. If it's a formatting error, the fix should be relatively trivial
-3. If it's a logical error, try to analyze what went wrong. Only when it gets very unwieldy should gdb be used. If necessary, rollback some files through git and start over.
+```bash
+"$compiler" -t src/luax.lua -b "$work/native" -o "$work/native/luax"
+"$compiler" tests/test_runtime_fastpaths.lua -k -b "$work/fixture" -o "$work/fixture/program"
+"$work/fixture/program"
+```
 
-Do not, under any circumstances, put debug prints in hot loops. This will severly clutter development and make things super hard to debug.
+- `-t` generates sources only. Add `-r` to inspect raw C++ or isolate formatting costs. Use a fresh directory for each mode.
+- `-k` preserves intermediates. Without it, a successful compile removes the entire `-b` directory. Always specify a dedicated build directory, especially when running `./build/luax`.
+- Root CMake builds the runtime. Generated CMake projects configure and build a shared configuration-specific runtime cache under `.luax-cache/`. Rerun configuration after runtime edits. Keep each executable beside its own `liblua5.4.so.0`, including with `--static-runtime`.
+- Fix emitted code at its source. Compare a small failing program under Lua 5.4 and LuaX. Inspect generated calls, temporaries, and control flow before adding instrumentation. Keep logging out of hot loops.
 
-## Forks in the Road
-Sometimes, it may be the case that things are just too large of a scope to complete successfully. In that case, step back, think of a new plan, and propose it like you would with implementation plans.
+## Verify the change
 
-## Conclusion
-This document should serve as a representative guide to updating LuaX. Should you have any further questions, please notify the user. The last thing that is needed is for invalid assumptions to derail the project.
+Add a regression case for the behavior being changed. For optimizations, exercise both the fast path and its fallback. Check evaluation order, multiple returns and nil padding, metamethod overrides, cache invalidation, and yields where relevant. Preserve ownership and GC roots across suspension.
+
+Choose checks by scope. Run the supported suite and differential checks for broad runtime or code generation changes.
+
+```bash
+python3 tooling/run_test_suite.py --luax "$compiler" --match runtime_fastpaths
+python3 tooling/run_test_suite.py --luax "$compiler"
+python3 tooling/check_lua54_differential.py --luax "$compiler"
+python3 tooling/check_determinism.py --luax "$compiler"
+python3 tooling/check_codegen_modes.py
+```
+
+- The suite compiles `tests/test_*.lua` separately. It skips `test_parallel.lua` because the parallel coroutine extensions are deferred. Standalone C++ tests need separate runs. Check `git status` for new fixtures hidden by `.gitignore`.
+- Determinism compares raw native and Lua-generated files. For formatter changes also compare formatted output and run `tests/test_formatter.lua`. The code generation mode check exercises synchronous and resumable output through Lua 5.4.
+- For ownership and allocation changes, rerun the differential command separately with `--sanitize` and `--alloc-stats`. Use `./tooling/check_slab_allocator.sh` for allocator changes.
+- Use `python3 tooling/check_runtime_cache.py` for cache and linking changes and `./tooling/check_capi_compat.sh` for Linux C module compatibility.
+- The shell checks hardcode `/tmp`, and `io.tmpfile()` uses the platform C library. Setting `TMPDIR` may only help the compiler and Python tools. Report environment limits, test adaptations, and skipped checks explicitly.
+
+## Measure performance fairly
+
+Build baseline programs with the original headers and runtime before making changes. Preserve their executables and adjacent libraries in separate directories. An older compiler binary can still compile against the current checkout's headers and runtime.
+
+```bash
+python3 tooling/runtime_benchmarks.py --luax "$compiler" --quick --runs 1 --warmups 0
+python3 tooling/runtime_benchmarks.py --luax "$compiler" --compare-lua lua5.4 --check --output "$work/results.json"
+```
+
+- Use quick mode for smoke tests only. The full run defaults to one warm-up and seven measured runs. Match hardware, compiler flags, inputs, seeds and loop counts. Keep other builds idle during timing.
+- `--compare-lua` verifies numeric checksums against the interpreter. In `interpreted_groups`, `luax_speedup` is interpreter median CPU time divided by compiled median CPU time. Values above 1 favor LuaX.
+- `--check` applies the regression threshold in `benchmarks/runtime_baseline.json` to the comparable non-coroutine groups. `--reference-luax PATH` switches that gate to a live comparison. Verify runtime isolation before relying on it. See `benchmarks/README.md` for details.
+- Report representative medians, regressions, and the comparison baseline. Include targeted measurements for changes outside the standard workloads. Separate execution time from startup, transpilation, and compilation. Leave historical baselines intact unless explicitly updating them.

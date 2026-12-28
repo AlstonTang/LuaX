@@ -53,6 +53,29 @@ int main() {
 	}
 	assert_full_collection(baseline);
 
+	// Empty and two-element tables fit both array slots in the table block.
+	// Moving from an inline property to overflow must not disturb the array.
+	for (bool literal : {false, true}) {
+		LuaValue table = literal ? LuaObject::create({}, {1LL, 2LL}) : LuaObject::create();
+		auto* obj = table.get<LuaObject*>();
+		auto* slots = obj->array_part.begin();
+		assert(static_cast<void*>(slots) == static_cast<void*>(obj + 1));
+		obj->set_item(1LL, LuaValue(10LL));
+		obj->set_item(2LL, LuaValue(20LL));
+		obj->set("first", LuaValue(1LL));
+		LuaMemberCache first("first");
+		assert(first.get(table).get<long long>() == 1);
+		obj->set("second", LuaValue(2LL));
+		assert(first.get(table).get<long long>() == 1);
+		assert(obj->array_part.begin() == slots);
+		obj->table_insert(2, table);
+		assert(obj->array_part.begin() != slots);
+		assert(obj->get_item(1LL).get<long long>() == 10);
+		assert(obj->get_item(2LL).get<LuaObject*>() == obj);
+		assert(obj->get_item(3LL).get<long long>() == 20);
+	}
+	assert_full_collection(baseline);
+
 	// Small arrays keep their slots with the owning object until the array grows.
 	{
 		LuaValue table = LuaObject::create({}, {1LL, 2LL, 3LL, 4LL, 5LL});
@@ -110,6 +133,25 @@ int main() {
 		table = LuaValue();
 	}
 	assert(luax_gc_live_count() > baseline);
+	assert_full_collection(baseline);
+
+	// Releasing an earlier object moves the last registry entry. A full
+	// collection must still recognize duplicate edges and an external root.
+	{
+		LuaValue hole = LuaObject::create();
+		LuaValue left = LuaObject::create();
+		LuaValue right = LuaObject::create();
+		left.get<LuaObject*>()->set("a", right);
+		left.get<LuaObject*>()->set("b", right);
+		right.get<LuaObject*>()->set("back", left);
+		hole = LuaValue();
+		right = LuaValue();
+		assert(luax_gc_collect() == 0);
+		assert(luax_gc_live_count() == baseline + 2);
+		left = LuaValue();
+		// Only left is buffered. Discover right through both edges.
+		assert(luax_gc_step(3) == 2);
+	}
 	assert_full_collection(baseline);
 
 	// Mutually recursive metatables.

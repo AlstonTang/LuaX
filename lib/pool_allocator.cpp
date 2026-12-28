@@ -24,21 +24,18 @@ namespace {
 #endif
 
 constexpr std::uint64_t ALLOCATION_MAGIC = 0x4C756158536C6162ULL;
-constexpr std::uint8_t FLAG_SLAB = 1;
-constexpr std::uint8_t FLAG_FALLBACK = 2;
+constexpr std::uint64_t FALLBACK_MAGIC = 0x4C75615846616C6CULL;
 
 struct Page;
 
+// Slabs share their size class through the page. Fallback blocks need only
+// their alignment to recover the base of the aligned allocation.
 struct alignas(std::max_align_t) AllocationHeader {
-	std::uint64_t magic{ALLOCATION_MAGIC};
+	std::uint64_t magic;
 	union {
-		Page* page{nullptr};
-		void* allocation_base;
+		Page* page;
+		std::size_t alignment;
 	};
-	std::size_t allocation_alignment{LuaObjectPool::ALIGNMENT};
-	std::uint16_t stats_index{0};
-	std::uint8_t flags{0};
-	std::uint8_t reserved{0};
 };
 
 constexpr std::size_t HEADER_BYTES =
@@ -119,24 +116,14 @@ constexpr std::size_t align_up(std::size_t value, std::size_t alignment) noexcep
 	return (value + alignment - 1) & ~(alignment - 1);
 }
 
-void* allocate_fallback(
-	std::size_t size, std::size_t alignment, std::size_t stats_index) {
-	const std::size_t effective_alignment =
-		std::max(alignment, LuaObjectPool::ALIGNMENT);
-	const std::size_t total =
-		HEADER_BYTES + size + effective_alignment - 1;
-	void* base = ::operator new(
-		total, std::align_val_t(effective_alignment));
-	const auto start =
-		reinterpret_cast<std::uintptr_t>(base) + HEADER_BYTES;
-	const auto address = align_up(start, effective_alignment);
-	void* payload = reinterpret_cast<void*>(address);
-	auto* header = header_from_payload(payload);
-	*header = AllocationHeader{};
-	header->allocation_base = base;
-	header->allocation_alignment = effective_alignment;
-	header->stats_index = static_cast<std::uint16_t>(stats_index);
-	header->flags = FLAG_FALLBACK;
+void* allocate_fallback(std::size_t size, std::size_t alignment) {
+	alignment = std::max(alignment, LuaObjectPool::ALIGNMENT);
+	const auto prefix = align_up(HEADER_BYTES, alignment);
+	if (size > SIZE_MAX - prefix) throw std::bad_alloc();
+	auto* base = static_cast<unsigned char*>(
+		::operator new(prefix + size, std::align_val_t(alignment)));
+	auto* payload = base + prefix;
+	new (payload - HEADER_BYTES) AllocationHeader{FALLBACK_MAGIC, {.alignment = alignment}};
 	return payload;
 }
 
@@ -275,12 +262,8 @@ void* LuaObjectPool::allocate(
 		state.shutdown.load(std::memory_order_acquire) ||
 		foreign || alignment > ALIGNMENT ||
 		size > BUCKET_SIZES[BUCKET_COUNT - 1])) {
-		const auto stats_index =
-			size > BUCKET_SIZES[BUCKET_COUNT - 1] ||
-			alignment > ALIGNMENT || foreign || state.shutdown.load()
-			? BUCKET_COUNT : bucket_index(size);
-		luax_alloc_stats::record_size_allocate(stats_index, size);
-		return allocate_fallback(size, alignment, stats_index);
+		luax_alloc_stats::record_size_allocate(BUCKET_COUNT, size);
+		return allocate_fallback(size, alignment);
 	}
 
 	drain_remote_frees(state);
@@ -296,10 +279,7 @@ void* LuaObjectPool::allocate(
 	} else {
 		auto* block = page->next_block;
 		page->next_block += page->stride;
-		auto* header = new (block) AllocationHeader();
-		header->page = page;
-		header->stats_index = static_cast<std::uint16_t>(index);
-		header->flags = FLAG_SLAB;
+		new (block) AllocationHeader{ALLOCATION_MAGIC, {.page = page}};
 		payload = block + HEADER_BYTES;
 	}
 	if (page->live++ == 0) --bucket.empty_pages;
@@ -312,6 +292,13 @@ void LuaObjectPool::deallocate(
 	void* pointer, std::size_t size, std::size_t alignment) noexcept {
 	if (!pointer) return;
 	auto* header = header_from_payload(pointer);
+	if (LUA_POOL_UNLIKELY(header->magic == FALLBACK_MAGIC)) {
+		luax_alloc_stats::record_size_deallocate(BUCKET_COUNT);
+		const auto stored_alignment = header->alignment;
+		auto* base = static_cast<unsigned char*>(pointer) - align_up(HEADER_BYTES, stored_alignment);
+		::operator delete(base, std::align_val_t(stored_alignment));
+		return;
+	}
 	if (LUA_POOL_UNLIKELY(header->magic != ALLOCATION_MAGIC)) {
 		// Foreign memory should never normally reach the managed allocator,
 		// but sized global fallback keeps teardown defensive.
@@ -323,15 +310,7 @@ void LuaObjectPool::deallocate(
 	}
 
 	(void)size;
-	luax_alloc_stats::record_size_deallocate(header->stats_index);
-	if (header->flags == FLAG_FALLBACK) {
-		const auto stored_alignment = header->allocation_alignment;
-		void* base = header->allocation_base;
-		header->magic = 0;
-		::operator delete(base, std::align_val_t(stored_alignment));
-		return;
-	}
-
+	luax_alloc_stats::record_size_deallocate(header->page->bucket_index);
 	auto& state = manager();
 	if (LUA_POOL_UNLIKELY(!pool_owner)) {
 		try {
@@ -371,8 +350,7 @@ bool LuaObjectPool::is_fallback_allocation(
 	const void* pointer) noexcept {
 	if (!pointer) return false;
 	const auto* header = header_from_payload(pointer);
-	return header->magic == ALLOCATION_MAGIC &&
-		header->flags == FLAG_FALLBACK;
+	return header->magic == FALLBACK_MAGIC;
 }
 
 std::size_t LuaObjectPool::page_count() noexcept {

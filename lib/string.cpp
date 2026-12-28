@@ -276,6 +276,23 @@ void string_dump(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 	out.clear();
 }
 
+// A single positive class of literal bytes can be scanned without parsing
+// the bracket expression again at every candidate position.
+static bool is_literal_class(std::string_view pattern) {
+	if (pattern.size() < 3 || pattern.front() != '[' || pattern.back() != ']' ||
+	    pattern[1] == '^') return false;
+	return pattern.substr(1, pattern.size() - 2).find_first_of("%-]") == std::string_view::npos;
+}
+
+static size_t find_literal_class(std::string_view s, std::string_view pattern, size_t start) {
+	bool members[256] = {};
+	for (unsigned char c : pattern.substr(1, pattern.size() - 2)) members[c] = true;
+	for (size_t i = start; i < s.size(); ++i) {
+		if (members[static_cast<unsigned char>(s[i])]) return i;
+	}
+	return std::string_view::npos;
+}
+
 // string.find
 void string_find(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 	if (n_args < 2) [[unlikely]] return;
@@ -294,11 +311,13 @@ void string_find(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 		return;
 	}
 
-	if (plain) {
-		auto pos = s.find(p, static_cast<size_t>(init - 1));
+	const bool literal = plain || p.find_first_of("^$*+?.([%-)") == std::string_view::npos;
+	if (literal || is_literal_class(p)) {
+		const size_t start = static_cast<size_t>(init - 1);
+		const auto pos = literal ? s.find(p, start) : find_literal_class(s, p, start);
 		if (pos != std::string_view::npos) {
 			out.push_back(static_cast<double>(pos + 1));
-			out.push_back(static_cast<double>(pos + p.length()));
+			out.push_back(static_cast<double>(pos + (literal ? p.length() : 1)));
 			return;
 		}
 	}

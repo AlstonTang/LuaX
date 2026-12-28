@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from decimal import Decimal
 import json
 import math
 import pathlib
@@ -55,8 +56,13 @@ def parse_sample(output: str, expected_mode: str) -> tuple[str, float]:
     raise RuntimeError(f"no benchmark record for {expected_mode!r} in output:\n{output}")
 
 
-def measure(executable: pathlib.Path, count: int, seed: int, mode: str, warmups: int, runs: int) -> dict[str, object]:
+def measure(
+    executable: pathlib.Path, count: int, seed: int, mode: str, warmups: int, runs: int,
+    *, interpreter: str | None = None,
+) -> dict[str, object]:
     command = [str(executable), str(count), str(seed), mode]
+    if interpreter:
+        command.insert(0, interpreter)
     for _ in range(warmups):
         run(command)
 
@@ -99,6 +105,10 @@ def main() -> int:
     parser.add_argument(
         "--reference-luax", type=pathlib.Path,
         help="also benchmark a previous-package LuaX binary and use the live paired result for --check",
+    )
+    parser.add_argument(
+        "--compare-lua", nargs="?", const="lua5.4", metavar="INTERPRETER",
+        help="run the same workloads under Lua (default lua5.4) and verify numeric checksums",
     )
     parser.add_argument("--baseline", type=pathlib.Path, default=DEFAULT_BASELINE)
     parser.add_argument("--runs", type=int, default=7)
@@ -171,6 +181,25 @@ def main() -> int:
         for mode, (configured_count, seed) in modernization_groups.items():
             count = max(1, int(configured_count * scale))
             groups[mode] = measure(modernization_exe, count, seed, mode, args.warmups, args.runs)
+
+        if args.compare_lua:
+            interpreted = {}
+            for mode, native in groups.items():
+                fixture = "benchmark_modernization.lua" if mode in modernization_groups else "benchmark_runtime.lua"
+                sample = measure(
+                    ROOT / "tests" / fixture, native["count"], native["seed"], mode,
+                    args.warmups, args.runs, interpreter=args.compare_lua,
+                )
+                # LuaX can print whole numbers in scientific notation.
+                if Decimal(native["checksum"]) != Decimal(sample["checksum"]):
+                    raise RuntimeError(
+                        f"{mode} checksum mismatch: LuaX {native['checksum']}, Lua {sample['checksum']}"
+                    )
+                if native["median_seconds"]:
+                    sample["luax_speedup"] = sample["median_seconds"] / native["median_seconds"]
+                interpreted[mode] = sample
+            results["interpreter"] = args.compare_lua
+            results["interpreted_groups"] = interpreted
 
         results["allocation_max_rss_kb"] = measure_rss(
             modernization_exe, max(1, int(200000 * scale)), 101

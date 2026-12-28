@@ -14,9 +14,16 @@ observable checksum. Seven measured runs and one warm-up are used by default.
 ```sh
 python3 tooling/runtime_benchmarks.py --luax ./build/luax
 python3 tooling/runtime_benchmarks.py --luax ./build/luax --check
+python3 tooling/runtime_benchmarks.py --luax ./build/luax --compare-lua lua5.4
 python3 tooling/runtime_benchmarks.py --luax ./build/luax --reference-luax /path/to/previous/luax --check
 python3 tooling/runtime_benchmarks.py --luax ./build/luax --quick --runs 1 --warmups 0
 ```
+
+`--compare-lua` runs each fixture with the same loop count, seed, and mode
+under Lua 5.4 and checks that its checksum matches LuaX. The
+`interpreted_groups` section reports the ratio of interpreted to compiled
+median CPU time as `luax_speedup`. Values above 1 favor LuaX. These timings
+exclude compilation and process startup.
 
 `--check` fails when the geometric mean of comparable non-coroutine runtime
 groups is more than 5% slower than `runtime_baseline.json`. Coroutine timing is
@@ -133,3 +140,20 @@ The Lua 5.4 differential fixture covers direct and aliased yields, resume values
 nested coroutines, metamethod yields, normalized errors, dead-coroutine behavior,
 and wrapping. Output is whitespace-normalized before comparison so the gate
 checks semantics rather than `print` separators.
+
+## Small table lifetime
+
+`table_lifetime.lua` keeps a batch of two-element tables alive, then drops
+the batch and requests a full collection. The modes cover literal construction,
+growth from empty, and self-references. Each row gives the mode, final value
+(checksum), and cumulative CPU seconds at the end of construction, after
+dropping the batch, and after collection. GNU time reports peak process RSS.
+
+```bash
+mkdir -p .luax-cache/tmp
+work=$(mktemp -d "$PWD/.luax-cache/tmp/tables.XXXXXX")
+./build/luax benchmarks/table_lifetime.lua -k -b "$work/build" -o "$work/tables"
+for mode in pairs grow cycle; do
+    /usr/bin/time -f '%M KiB' "$work/tables" 120000 "$mode"
+done
+```

@@ -27,6 +27,20 @@ sparse[301] = 33
 array_value, sparse_value = read_integer_slots(sparse)
 check(array_value == 10 and sparse_value == 33, "literal integer read from the hash part")
 
+local function read_key(obj, key) return obj[key] end
+local function write_key(obj, key, value) obj[key] = value end
+local keyed = {}
+write_key(keyed, 400, 8)
+write_key(keyed, 400.0, 9)
+check(read_key(keyed, 400) == 9 and read_key(keyed, 400.0) == 9, "equivalent numeric keys")
+write_key(keyed, "name", 10)
+local suffix = "me"
+write_key(keyed, "na" .. suffix, 11)
+check(read_key(keyed, "name") == 11 and read_key(keyed, "na" .. suffix) == 11, "equal string keys")
+write_key(keyed, "name", nil)
+check(read_key(keyed, "name") == nil, "cached dynamic key deletion")
+check(read_key({name = 12}, "name") == 12, "same key on another table")
+
 local function field(row) return row.x end
 local row = { x = 4 }
 check(field(row) == 4, "inline property")
@@ -39,6 +53,14 @@ local immediate = function(n) return source.value + n end
 check(immediate(2) == 12, "local closure call")
 source.value = 20
 check(immediate(2) == 22, "local closure still sees table writes")
+
+-- The direct-only closure borrows the binding for its enclosing scope.
+local current = { value = 7 }
+local read_current = function() return current.value end
+check(read_current() == 7, "initial local table capture")
+current = { value = 9 }
+collectgarbage("collect")
+check(read_current() == 9, "local closure observes table rebinding")
 
 local escaped = function(n) return source.value + n end
 local function invoke_escaped() return escaped(3) end
@@ -119,6 +141,17 @@ local methods = { value = 2, add = function(self, n) return self.value + n end }
 check(methods:add(3) == 5, "method lookup")
 methods.add = function(self, n) return self.value * n end
 check(methods:add(3) == 6, "mutated method")
+
+-- Array loads keep these operands boxed across integer, float and mixed pairs.
+local nums = {-7, 3, 2.5, -0.5, -140737488355328, 140737488355327}
+check(nums[1] + nums[2] == -4 and nums[1] - nums[2] == -10 and nums[1] * nums[2] == -21,
+    "boxed integer arithmetic")
+check(nums[3] + nums[4] == 2 and nums[3] - nums[4] == 3 and nums[3] * nums[4] == -1.25,
+    "boxed floating-point arithmetic")
+check(nums[1] + nums[3] == -4.5 and nums[3] - nums[1] == 9.5 and nums[1] * nums[4] == 3.5,
+    "mixed numeric arithmetic")
+check(nums[5] + nums[6] == -1 and nums[5] * nums[2] == -422212465065984,
+    "sign extension at the boxed integer boundary")
 
 local arithmetic_state = { calls = 0 }
 local arithmetic_mt = {

@@ -5,6 +5,7 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include <variant>
 #include <memory>
 #include <optional>
 #include <functional>
@@ -784,10 +785,24 @@ public:
 		LuaValue second;
 	};
 	class SmallProperties {
+		using Overflow = std::vector<PropPair, PoolAllocator<PropPair>>;
+		// Only one representation is live. Sharing storage leaves room in the
+		// table's slab block for the first two array elements.
+		std::variant<std::monostate, PropPair, Overflow> storage_;
+
 	public:
-		std::size_t size() const noexcept { return first_ ? 1 : overflow_.size(); }
-		PropPair* data() noexcept { return first_ ? &*first_ : overflow_.data(); }
-		const PropPair* data() const noexcept { return first_ ? &*first_ : overflow_.data(); }
+		std::size_t size() const noexcept {
+			if (auto* many = std::get_if<Overflow>(&storage_)) return many->size();
+			return std::holds_alternative<PropPair>(storage_) ? 1 : 0;
+		}
+		PropPair* data() noexcept {
+			if (auto* many = std::get_if<Overflow>(&storage_)) return many->data();
+			return std::get_if<PropPair>(&storage_);
+		}
+		const PropPair* data() const noexcept {
+			if (auto* many = std::get_if<Overflow>(&storage_)) return many->data();
+			return std::get_if<PropPair>(&storage_);
+		}
 		PropPair* begin() noexcept { return data(); }
 		const PropPair* begin() const noexcept { return data(); }
 		PropPair* end() noexcept { return data() + size(); }
@@ -797,29 +812,29 @@ public:
 
 		void reserve(std::size_t count) {
 			if (count <= 1) return;
-			overflow_.reserve(count);
-			if (first_) {
-				overflow_.push_back(std::move(*first_));
-				first_.reset();
+			if (auto* many = std::get_if<Overflow>(&storage_)) {
+				many->reserve(count);
+				return;
 			}
+			Overflow next;
+			next.reserve(count);
+			if (auto* one = std::get_if<PropPair>(&storage_)) next.push_back(std::move(*one));
+			storage_.emplace<Overflow>(std::move(next));
 		}
 		void push_back(PropPair value) {
-			if (first_) reserve(2);
-			if (overflow_.capacity() != 0) overflow_.push_back(std::move(value));
-			else first_.emplace(std::move(value));
+			if (std::holds_alternative<std::monostate>(storage_)) {
+				storage_.emplace<PropPair>(std::move(value));
+				return;
+			}
+			if (std::holds_alternative<PropPair>(storage_)) reserve(2);
+			std::get<Overflow>(storage_).push_back(std::move(value));
 		}
 		void erase(const PropPair* position) {
-			if (first_) first_.reset();
-			else overflow_.erase(overflow_.begin() + (position - overflow_.data()));
+			if (auto* many = std::get_if<Overflow>(&storage_))
+				many->erase(many->begin() + (position - many->data()));
+			else clear();
 		}
-		void clear() noexcept {
-			first_.reset();
-			overflow_.clear();
-		}
-
-	private:
-		std::vector<PropPair, PoolAllocator<PropPair>> overflow_;
-		std::optional<PropPair> first_;
+		void clear() noexcept { storage_.emplace<std::monostate>(); }
 	};
 	SmallProperties small_props;
 	using PropMap = LuaFlatMap;
@@ -1062,8 +1077,7 @@ struct LuaAccessCache {
 			if (!slot.is_nil()) return slot;
 		}
 		const LuaValue lookup_key(index);
-		if (initialized && value && base && base == object && base->layout_version == object_version &&
-			key.raw_data() == lookup_key.raw_data()) return *value;
+		if (matches(base) && key.raw_data() == lookup_key.raw_data()) return *value;
 		return get_slow(base, lookup_key);
 	}
 	LUAX_FORCE_INLINE LuaValue get_integer(const LuaValue& base, long long index) {
@@ -1073,8 +1087,7 @@ struct LuaAccessCache {
 		return lua_get_member(base, LuaValue(index));
 	}
 	LUAX_FORCE_INLINE LuaValue get(LuaObject* base, const LuaValue& lookup_key) {
-		if (initialized && base == object && value && base &&
-			base->layout_version == object_version && LuaValueEq{}(key, lookup_key)) [[likely]]
+		if (matches(base) && key_matches(lookup_key)) [[likely]]
 			return *value;
 		if (const auto* slot = array_slot(base, lookup_key); slot && !slot->is_nil())
 			return *slot;
@@ -1088,8 +1101,7 @@ struct LuaAccessCache {
 	}
 	void set_slow(LuaObject* base, const LuaValue& lookup_key, const LuaValue& new_value);
 	void set(LuaObject* base, const LuaValue& lookup_key, const LuaValue& new_value) {
-		if (initialized && base == object && value && base && !new_value.is_nil() &&
-			base->layout_version == object_version && LuaValueEq{}(key, lookup_key)) [[likely]] {
+		if (!new_value.is_nil() && matches(base) && key_matches(lookup_key)) [[likely]] {
 			*value = new_value;
 			base->note_value_mutation();
 			return;
@@ -1106,6 +1118,18 @@ struct LuaAccessCache {
 	}
 
 private:
+	// The slow paths publish initialized only after finding a non-null own
+	// slot on a non-null table. Check its version before touching the slot.
+	LUAX_FORCE_INLINE bool matches(LuaObject* base) const {
+		return initialized && base == object && base->layout_version == object_version;
+	}
+
+	LUAX_FORCE_INLINE bool key_matches(const LuaValue& lookup_key) const {
+		// A cached table key cannot be NaN. Distinct representations can
+		// still compare equal (owned strings, integral floats, signed zero).
+		return key.raw_data() == lookup_key.raw_data() || LuaValueEq{}(key, lookup_key);
+	}
+
 	static LuaValue* array_slot(LuaObject* base, const LuaValue& lookup_key) {
 		if (!base || (lookup_key.raw_data() & TAG_MASK) != TAG_INTEGER) return nullptr;
 		const auto index = lookup_key.get<long long>();
@@ -1227,7 +1251,7 @@ inline long long get_long_long(const LuaValue& value) {
 }
 
 inline LuaObject* get_object(const LuaValue& value) {
-	if (value.index() == INDEX_OBJECT) return value.get<LuaObject*>();
+	if ((value.raw_data() & TAG_MASK) == TAG_OBJECT) [[likely]] return value.get<LuaObject*>();
 	throw std::runtime_error("Type error: expected table or userdata.");
 }
 
@@ -1863,17 +1887,16 @@ inline LuaValue as_view(const LuaValue& v) {
 
 extern LuaObject* _G;
 
-inline double to_double(const LuaValue& v) {
-	const auto raw = v.raw_data();
-	if (raw < NAN_MASK) [[likely]] return v.get<double>();
-	const auto tag = raw & TAG_MASK;
-	if (tag == TAG_INTEGER) return static_cast<double>(v.get<long long>());
-	if (tag == TAG_STRING) {
-		char* end;
-		std::string s(v.get<std::string_view>());
-		double res = std::strtod(s.c_str(), &end);
-		if (end != s.c_str()) return res;
-	}
+inline double lua_string_to_double(const LuaValue& v) {
+	char* end;
+	std::string s(v.get<std::string_view>());
+	double res = std::strtod(s.c_str(), &end);
+	return end != s.c_str() ? res : 0.0;
+}
+
+LUAX_FORCE_INLINE double to_double(const LuaValue& v) {
+	if (v.is_number()) [[likely]] return v.get<double>();
+	if ((v.raw_data() & TAG_MASK) == TAG_STRING) return lua_string_to_double(v);
 	return 0.0;
 }
 
@@ -1911,34 +1934,31 @@ inline LuaValue operator-(const LuaValue& a) {
 	throw std::runtime_error("attempt to perform arithmetic on a " + get_lua_type_name(a) + " value");
 }
 
-// Keep the numeric hot path small at generated call sites.
+// Keep the mixed-number and metamethod paths out of generated arithmetic chains.
+// Addition is common in long accumulator expressions, so keep its integer
+// case here as well. Subtraction and multiplication handle integer pairs inline.
+template <LuaObject::Metamethod Method>
 #if defined(__GNUC__) || defined(__clang__)
 [[gnu::noinline]]
 #endif
-inline LuaValue lua_add_non_doubles(const LuaValue& a, const LuaValue& b) {
-	const uint32_t dispatch = (static_cast<uint32_t>(a.index()) << 8) | static_cast<uint32_t>(b.index());
-
-	switch (dispatch) {
-		case (INDEX_INTEGER << 8) | INDEX_INTEGER:
-			return a.get<long long>() + b.get<long long>();
-		
-		case (INDEX_INTEGER << 8) | INDEX_DOUBLE:
-			return static_cast<double>(a.get<long long>()) + b.get<double>();
-			
-		case (INDEX_DOUBLE << 8) | INDEX_INTEGER:
-			return a.get<double>() + static_cast<double>(b.get<long long>());
-			
-		default: [[unlikely]]
-			return lua_arith_error_or_metamethod(a, b, LuaObject::Metamethod::Add);
+inline LuaValue lua_binary_non_doubles(const LuaValue& a, const LuaValue& b) {
+	using Op = LuaObject::Metamethod;
+	static_assert(Method == Op::Add || Method == Op::Sub || Method == Op::Mul);
+	if constexpr (Method == Op::Add) {
+		if ((a.raw_data() & TAG_MASK) == TAG_INTEGER && (b.raw_data() & TAG_MASK) == TAG_INTEGER)
+			return lua_int_add(a.get<long long>(), b.get<long long>());
 	}
+	if (!a.is_number() || !b.is_number()) return lua_arith_error_or_metamethod(a, b, Method);
+	if constexpr (Method == Op::Add) return a.get<double>() + b.get<double>();
+	if constexpr (Method == Op::Sub) return a.get<double>() - b.get<double>();
+	return a.get<double>() * b.get<double>();
 }
 
 LUAX_FORCE_INLINE LuaValue operator+(const LuaValue& a, const LuaValue& b) {
 	if (a.raw_data() < NAN_MASK && b.raw_data() < NAN_MASK) [[likely]]
 		return a.get<double>() + b.get<double>();
-	return lua_add_non_doubles(a, b);
+	return lua_binary_non_doubles<LuaObject::Metamethod::Add>(a, b);
 }
-// ... repeat pattern for - and * ...
 
 inline LuaValue operator+(const LuaValue& a, double b) { return to_double(a) + b; }
 inline LuaValue operator+(double a, const LuaValue& b) { return a + to_double(b); }
@@ -1953,69 +1973,41 @@ inline LuaValue operator+(long long a, const LuaValue& b) {
 inline LuaValue operator+(const LuaValue& a, int b) { return a + static_cast<long long>(b); }
 inline LuaValue operator+(int a, const LuaValue& b) { return static_cast<long long>(a) + b; }
 
-inline LuaValue operator-(const LuaValue& a, const LuaValue& b) {
-	// Combined type key for single-branch dispatch
-	const uint32_t dispatch = (static_cast<uint32_t>(a.index()) << 8) | static_cast<uint32_t>(b.index());
-
-	switch (dispatch) {
-		case (INDEX_INTEGER << 8) | INDEX_INTEGER:
-			return a.get<long long>() - b.get<long long>();
-		
-		case (INDEX_INTEGER << 8) | INDEX_DOUBLE:
-			return static_cast<double>(a.get<long long>()) - b.get<double>();
-			
-		case (INDEX_DOUBLE << 8) | INDEX_INTEGER:
-			return a.get<double>() - static_cast<double>(b.get<long long>());
-			
-		case (INDEX_DOUBLE << 8) | INDEX_DOUBLE:
-			return a.get<double>() - b.get<double>();
-
-		default: [[unlikely]]
-			return lua_arith_error_or_metamethod(a, b, LuaObject::Metamethod::Sub);
-	}
+LUAX_FORCE_INLINE LuaValue operator-(const LuaValue& a, const LuaValue& b) {
+	if (a.raw_data() < NAN_MASK && b.raw_data() < NAN_MASK) [[likely]]
+		return a.get<double>() - b.get<double>();
+	if ((a.raw_data() & TAG_MASK) == TAG_INTEGER && (b.raw_data() & TAG_MASK) == TAG_INTEGER)
+		return lua_int_sub(a.get<long long>(), b.get<long long>());
+	return lua_binary_non_doubles<LuaObject::Metamethod::Sub>(a, b);
 }
 
 inline LuaValue operator-(const LuaValue& a, double b) { return to_double(a) - b; }
 inline LuaValue operator-(double a, const LuaValue& b) { return a - to_double(b); }
 inline LuaValue operator-(const LuaValue& a, long long b) {
-	if (a.index() == INDEX_INTEGER) [[likely]] return a.get<long long>() - b;
+	if ((a.raw_data() & TAG_MASK) == TAG_INTEGER) return lua_int_sub(a.get<long long>(), b);
 	return to_double(a) - static_cast<double>(b);
 }
 inline LuaValue operator-(long long a, const LuaValue& b) {
-	if (b.index() == INDEX_INTEGER) [[likely]] return a - b.get<long long>();
+	if ((b.raw_data() & TAG_MASK) == TAG_INTEGER) return lua_int_sub(a, b.get<long long>());
 	return static_cast<double>(a) - to_double(b);
 }
 
-inline LuaValue operator*(const LuaValue& a, const LuaValue& b) {
-	// Combined type key for single-branch dispatch
-	const uint32_t dispatch = (static_cast<uint32_t>(a.index()) << 8) | static_cast<uint32_t>(b.index());
-
-	switch (dispatch) {
-		case (INDEX_INTEGER << 8) | INDEX_INTEGER:
-			return a.get<long long>() * b.get<long long>();
-		
-		case (INDEX_INTEGER << 8) | INDEX_DOUBLE:
-			return static_cast<double>(a.get<long long>()) * b.get<double>();
-			
-		case (INDEX_DOUBLE << 8) | INDEX_INTEGER:
-			return a.get<double>() * static_cast<double>(b.get<long long>());
-			
-		case (INDEX_DOUBLE << 8) | INDEX_DOUBLE:
-			return a.get<double>() * b.get<double>();
-
-		default: [[unlikely]]
-			return lua_arith_error_or_metamethod(a, b, LuaObject::Metamethod::Mul);
-	}
+LUAX_FORCE_INLINE LuaValue operator*(const LuaValue& a, const LuaValue& b) {
+	if (a.raw_data() < NAN_MASK && b.raw_data() < NAN_MASK) [[likely]]
+		return a.get<double>() * b.get<double>();
+	if ((a.raw_data() & TAG_MASK) == TAG_INTEGER && (b.raw_data() & TAG_MASK) == TAG_INTEGER)
+		return lua_int_mul(a.get<long long>(), b.get<long long>());
+	return lua_binary_non_doubles<LuaObject::Metamethod::Mul>(a, b);
 }
 
 inline LuaValue operator*(const LuaValue& a, double b) { return to_double(a) * b; }
 inline LuaValue operator*(double a, const LuaValue& b) { return a * to_double(b); }
 inline LuaValue operator*(const LuaValue& a, long long b) {
-	if (a.index() == INDEX_INTEGER) [[likely]] return a.get<long long>() * b;
+	if ((a.raw_data() & TAG_MASK) == TAG_INTEGER) return lua_int_mul(a.get<long long>(), b);
 	return to_double(a) * static_cast<double>(b);
 }
 inline LuaValue operator*(long long a, const LuaValue& b) {
-	if (b.index() == INDEX_INTEGER) [[likely]] return a * b.get<long long>();
+	if ((b.raw_data() & TAG_MASK) == TAG_INTEGER) return lua_int_mul(a, b.get<long long>());
 	return static_cast<double>(a) * to_double(b);
 }
 

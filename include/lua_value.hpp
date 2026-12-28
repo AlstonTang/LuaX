@@ -554,9 +554,8 @@ template <> LUAX_FORCE_INLINE bool LuaValue::get<bool>() const { return data & 1
 
 template <> LUAX_FORCE_INLINE long long LuaValue::get<long long>() const {
     if ((data & TAG_MASK) == TAG_INTEGER) {
-        uint64_t payload = data & PAYLOAD_MASK;
-        if (payload & (1ULL << 47)) payload |= TAG_MASK; // Sign extend
-        return static_cast<long long>(payload);
+        // C++20 signed right shift sign-extends the 48-bit payload.
+        return static_cast<int64_t>(data << 16) >> 16;
     }
     return static_cast<long long>(get<double>());
 }

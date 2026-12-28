@@ -2,7 +2,6 @@
 
 local Formatter = {}
 
-local byte = string.byte
 local sub = string.sub
 local concat = table.concat
 local rep = string.rep
@@ -23,12 +22,12 @@ function Formatter.format_cpp_code(code)
 		local first = 1
 		local last = #line
 		while first <= last do
-			local c = byte(line, first)
+			local c = line:byte(first)
 			if c ~= SPACE and c ~= TAB and c ~= CR then break end
 			first = first + 1
 		end
 		while last >= first do
-			local c = byte(line, last)
+			local c = line:byte(last)
 			if c ~= SPACE and c ~= TAB and c ~= CR then break end
 			last = last - 1
 		end
@@ -42,48 +41,57 @@ function Formatter.format_cpp_code(code)
 			local leading_close_braces = 0
 			local at_statement_start = true
 			local quote = nil
-			local escaped = false
-
-			-- Most generated lines contain no lexical delimiter. Let the native
-			-- string scanner skip those lines without creating a byte array.
-			if block_comment or line:find("[{}\"'/]") then
-				local i = first
-				while i <= last do
-					local c = byte(line, i)
-					if block_comment then
-						if c == STAR and i < last and byte(line, i + 1) == SLASH then
-							block_comment = false
-							i = i + 1
-						end
-					elseif quote then
-						if escaped then
-							escaped = false
-						elseif c == BACKSLASH then
-							escaped = true
-						elseif c == quote then
-							quote = nil
+			local i = first
+			while i <= last do
+				if block_comment then
+					local finish = line:find("*/", i, true)
+					if not finish then break end
+					block_comment = false
+					i = finish + 2
+				elseif quote then
+					local special = line:find(quote, i)
+					if not special then break end
+					if line:byte(special) == BACKSLASH then
+						i = special + 2
+					else
+						quote = nil
+						i = special + 1
+					end
+				else
+					-- Skip ordinary text in one search. Only whitespace may
+					-- separate consecutive closing braces at the start.
+					local pos = line:find("[{}\"'/]", i)
+					if not pos then break end
+					local c = line:byte(pos)
+					if c == RBRACE then
+						close_braces = close_braces + 1
+						if at_statement_start then
+							while i < pos do
+								local space = line:byte(i)
+								if space ~= SPACE and space ~= TAB and space ~= CR then break end
+								i = i + 1
+							end
+							at_statement_start = i == pos
+							if at_statement_start then leading_close_braces = leading_close_braces + 1 end
 						end
 					else
-						if c == SLASH and i < last and byte(line, i + 1) == SLASH then
-							break
-						elseif c == SLASH and i < last and byte(line, i + 1) == STAR then
-							block_comment = true
-							i = i + 1
-							at_statement_start = false
-						elseif c == DQUOTE or c == SQUOTE then
-							quote = c
-							at_statement_start = false
+						at_statement_start = false
+						if c == SLASH and pos < last then
+							local following = line:byte(pos + 1)
+							if following == SLASH then break end
+							if following == STAR then
+								block_comment = true
+								pos = pos + 1
+							end
+						elseif c == DQUOTE then
+							quote = '[\\"]'
+						elseif c == SQUOTE then
+							quote = "[\\']"
 						elseif c == LBRACE then
 							open_braces = open_braces + 1
-							at_statement_start = false
-						elseif c == RBRACE then
-							close_braces = close_braces + 1
-							if at_statement_start then leading_close_braces = leading_close_braces + 1 end
-						elseif c ~= SPACE and c ~= TAB and c ~= CR then
-							at_statement_start = false
 						end
 					end
-					i = i + 1
+					i = pos + 1
 				end
 			end
 
