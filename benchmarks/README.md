@@ -176,3 +176,24 @@ for mode in fields tags array; do
     lua5.4 benchmarks/record_access.lua 2500 "$mode"
 done
 ```
+
+## Numeric updates and nested arrays
+
+`numeric_updates.lua` times four common operations. The `counter` case
+increments a field on one record. The `scatter` case cycles through 128
+records at the same site. The `defaults` case calls one arithmetic helper
+with both one and two arguments. The `nested` case reads a fixed column
+from 128 rows per pass. Each mode asserts its checksum outside the timed
+interval and prints the mode, checksum and CPU seconds.
+
+```bash
+mkdir -p .luax-cache/tmp
+work=$(mktemp -d "$PWD/.luax-cache/tmp/numbers.XXXXXX")
+./build/luax benchmarks/numeric_updates.lua -k -b "$work/build" -o "$work/numbers"
+for mode in counter scatter defaults nested; do
+    count=3000000
+    if [ "$mode" = nested ]; then count=20000; fi
+    "$work/numbers" "$count" "$mode"
+    lua5.4 benchmarks/numeric_updates.lua "$count" "$mode"
+done
+```

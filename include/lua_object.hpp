@@ -1033,6 +1033,8 @@ struct LuaMemberCache {
 			return get(reinterpret_cast<LuaObject*>(raw & PAYLOAD_MASK));
 		return get_non_table(base);
 	}
+	template<LuaObject::Metamethod Op, class Base>
+	LUAX_FORCE_INLINE void update_integer(const Base& receiver, long long operand);
 	void set_slow(LuaObject* base, const LuaValue& new_value);
 	LUAX_FORCE_INLINE void set(LuaObject* base, const LuaValue& new_value) {
 		if (base && base == object && value && value_owner == base && !new_value.is_nil() &&
@@ -1059,6 +1061,7 @@ struct LuaMemberCache {
 	}
 
 private:
+	void update_integer_slow(const LuaValue& receiver, long long operand, LuaObject::Metamethod op);
 	// Across different instances only the offset is reusable. Validate the
 	// interned key on the new table before using the slot.
 	LuaValue* find_own(LuaObject* base);
@@ -1075,21 +1078,20 @@ struct LuaAccessCache {
 	bool initialized{false};
 
 	LuaValue get_slow(LuaObject* base, const LuaValue& lookup_key);
-	LUAX_FORCE_INLINE LuaValue get_integer(LuaObject* base, long long index) {
-		const auto offset = static_cast<uint64_t>(index) - 1;
-		if (base && offset < base->array_part.size()) [[likely]] {
-			const auto& slot = base->array_part[offset];
-			if (!slot.is_nil()) return slot;
-		}
-		const LuaValue lookup_key(index);
-		if (matches(base) && key.raw_data() == lookup_key.raw_data()) return *value;
-		return get_slow(base, lookup_key);
+	template<class Base>
+	LUAX_FORCE_INLINE LuaValue get_integer(const Base& base, long long index) {
+		if (const auto* slot = present_integer(base, index)) [[likely]] return *slot;
+		return integer_miss(base, index);
 	}
-	LUAX_FORCE_INLINE LuaValue get_integer(const LuaValue& base, long long index) {
-		const auto raw = base.raw_data();
-		if ((raw & TAG_MASK) == TAG_OBJECT) [[likely]]
-			return get_integer(reinterpret_cast<LuaObject*>(raw & PAYLOAD_MASK), index);
-		return lua_get_member(base, LuaValue(index));
+	template<class Base>
+	LUAX_FORCE_INLINE LuaValue get_nested_integer(const Base& base, long long row,
+			LuaAccessCache& inner, long long column) {
+		if (const auto* item = present_integer(base, row)) [[likely]] {
+			if (const auto* slot = present_integer(*item, column)) [[likely]] return *slot;
+			// The inner __index can delete the row while it runs.
+			return inner.integer_miss(LuaValue(*item), column);
+		}
+		return inner.get_integer(integer_miss(base, row), column);
 	}
 	template<class Base>
 	LUAX_FORCE_INLINE bool truthy_integer(const Base& base, long long index);
@@ -1127,8 +1129,16 @@ struct LuaAccessCache {
 	}
 
 private:
-	// Borrow only for non-reentrant tests. A miss can invoke __index, so
-	// the caller must use the ordinary owning getter in that case.
+	template<class Base>
+#if defined(__GNUC__) || defined(__clang__)
+	[[gnu::noinline]]
+#endif
+	bool truthy_integer_miss(const Base& base, long long index);
+
+	LuaValue integer_miss(LuaObject* base, long long index);
+	LuaValue integer_miss(const LuaValue& base, long long index);
+
+	// Borrow only until the next operation that can call Lua.
 	static const LuaValue* present_integer(LuaObject* base, long long index) {
 		const auto offset = static_cast<uint64_t>(index) - 1;
 		if (base && offset < base->array_part.size()) {
@@ -1733,14 +1743,19 @@ inline bool lua_equals_interned_string(const LuaValue& value, const LuaValue& li
 template<class Base>
 LUAX_FORCE_INLINE bool LuaAccessCache::truthy_integer(const Base& base, long long index) {
 	if (auto* slot = present_integer(base, index)) return is_lua_truthy(*slot);
-	return is_lua_truthy(get_integer(base, index));
+	return truthy_integer_miss(base, index);
+}
+
+template<class Base>
+bool LuaAccessCache::truthy_integer_miss(const Base& base, long long index) {
+	return is_lua_truthy(integer_miss(base, index));
 }
 
 template<class Base>
 LUAX_FORCE_INLINE bool LuaAccessCache::equals_integer_string(
 	const Base& base, long long index, const LuaValue& literal) {
 	if (auto* slot = present_integer(base, index)) return lua_equals_interned_string(*slot, literal);
-	return lua_equals_interned_string(get_integer(base, index), literal);
+	return lua_equals_interned_string(integer_miss(base, index), literal);
 }
 
 // Optimized String View Overloads
@@ -1998,15 +2013,41 @@ LUAX_FORCE_INLINE LuaValue operator+(const LuaValue& a, const LuaValue& b) {
 	return lua_binary_non_doubles<LuaObject::Metamethod::Add>(a, b);
 }
 
-inline LuaValue operator+(const LuaValue& a, double b) { return to_double(a) + b; }
-inline LuaValue operator+(double a, const LuaValue& b) { return a + to_double(b); }
+// Keep the operand order for non-commutative arithmetic and metamethods.
+// A boxed table or userdata must never go through numeric coercion.
+template<LuaObject::Metamethod Op, bool ScalarFirst, class Scalar>
+LUAX_FORCE_INLINE LuaValue lua_scalar_arithmetic(const LuaValue& boxed, Scalar scalar) {
+	using Method = LuaObject::Metamethod;
+	static_assert(Op == Method::Add || Op == Method::Sub || Op == Method::Mul);
+	if constexpr (std::is_same_v<Scalar, long long>) {
+		if ((boxed.raw_data() & TAG_MASK) == TAG_INTEGER) {
+			const auto integer = boxed.get<long long>();
+			if constexpr (Op == Method::Add) return lua_int_add(integer, scalar);
+			if constexpr (Op == Method::Mul) return lua_int_mul(integer, scalar);
+			return ScalarFirst ? lua_int_sub(scalar, integer) : lua_int_sub(integer, scalar);
+		}
+	}
+	if (!boxed.is_number() && (boxed.raw_data() & TAG_MASK) != TAG_STRING) [[unlikely]] {
+		if constexpr (ScalarFirst) return lua_arith_error_or_metamethod(LuaValue(scalar), boxed, Op);
+		return lua_arith_error_or_metamethod(boxed, LuaValue(scalar), Op);
+	}
+	const auto number = to_double(boxed);
+	if constexpr (Op == Method::Add) return number + scalar;
+	if constexpr (Op == Method::Mul) return number * scalar;
+	return ScalarFirst ? scalar - number : number - scalar;
+}
+
+inline LuaValue operator+(const LuaValue& a, double b) {
+	return lua_scalar_arithmetic<LuaObject::Metamethod::Add, false>(a, b);
+}
+inline LuaValue operator+(double a, const LuaValue& b) {
+	return lua_scalar_arithmetic<LuaObject::Metamethod::Add, true>(b, a);
+}
 inline LuaValue operator+(const LuaValue& a, long long b) {
-	if ((a.raw_data() & TAG_MASK) == TAG_INTEGER) return lua_int_add(a.get<long long>(), b);
-	return to_double(a) + static_cast<double>(b);
+	return lua_scalar_arithmetic<LuaObject::Metamethod::Add, false>(a, b);
 }
 inline LuaValue operator+(long long a, const LuaValue& b) {
-	if ((b.raw_data() & TAG_MASK) == TAG_INTEGER) return lua_int_add(a, b.get<long long>());
-	return static_cast<double>(a) + to_double(b);
+	return lua_scalar_arithmetic<LuaObject::Metamethod::Add, true>(b, a);
 }
 inline LuaValue operator+(const LuaValue& a, int b) { return a + static_cast<long long>(b); }
 inline LuaValue operator+(int a, const LuaValue& b) { return static_cast<long long>(a) + b; }
@@ -2019,15 +2060,17 @@ LUAX_FORCE_INLINE LuaValue operator-(const LuaValue& a, const LuaValue& b) {
 	return lua_binary_non_doubles<LuaObject::Metamethod::Sub>(a, b);
 }
 
-inline LuaValue operator-(const LuaValue& a, double b) { return to_double(a) - b; }
-inline LuaValue operator-(double a, const LuaValue& b) { return a - to_double(b); }
+inline LuaValue operator-(const LuaValue& a, double b) {
+	return lua_scalar_arithmetic<LuaObject::Metamethod::Sub, false>(a, b);
+}
+inline LuaValue operator-(double a, const LuaValue& b) {
+	return lua_scalar_arithmetic<LuaObject::Metamethod::Sub, true>(b, a);
+}
 inline LuaValue operator-(const LuaValue& a, long long b) {
-	if ((a.raw_data() & TAG_MASK) == TAG_INTEGER) return lua_int_sub(a.get<long long>(), b);
-	return to_double(a) - static_cast<double>(b);
+	return lua_scalar_arithmetic<LuaObject::Metamethod::Sub, false>(a, b);
 }
 inline LuaValue operator-(long long a, const LuaValue& b) {
-	if ((b.raw_data() & TAG_MASK) == TAG_INTEGER) return lua_int_sub(a, b.get<long long>());
-	return static_cast<double>(a) - to_double(b);
+	return lua_scalar_arithmetic<LuaObject::Metamethod::Sub, true>(b, a);
 }
 
 LUAX_FORCE_INLINE LuaValue operator*(const LuaValue& a, const LuaValue& b) {
@@ -2038,15 +2081,34 @@ LUAX_FORCE_INLINE LuaValue operator*(const LuaValue& a, const LuaValue& b) {
 	return lua_binary_non_doubles<LuaObject::Metamethod::Mul>(a, b);
 }
 
-inline LuaValue operator*(const LuaValue& a, double b) { return to_double(a) * b; }
-inline LuaValue operator*(double a, const LuaValue& b) { return a * to_double(b); }
+inline LuaValue operator*(const LuaValue& a, double b) {
+	return lua_scalar_arithmetic<LuaObject::Metamethod::Mul, false>(a, b);
+}
+inline LuaValue operator*(double a, const LuaValue& b) {
+	return lua_scalar_arithmetic<LuaObject::Metamethod::Mul, true>(b, a);
+}
 inline LuaValue operator*(const LuaValue& a, long long b) {
-	if ((a.raw_data() & TAG_MASK) == TAG_INTEGER) return lua_int_mul(a.get<long long>(), b);
-	return to_double(a) * static_cast<double>(b);
+	return lua_scalar_arithmetic<LuaObject::Metamethod::Mul, false>(a, b);
 }
 inline LuaValue operator*(long long a, const LuaValue& b) {
-	if ((b.raw_data() & TAG_MASK) == TAG_INTEGER) return lua_int_mul(a, b.get<long long>());
-	return static_cast<double>(a) * to_double(b);
+	return lua_scalar_arithmetic<LuaObject::Metamethod::Mul, true>(b, a);
+}
+
+// A numeric own property cannot invoke Lua during the update. Validate the
+// cached slot once for both operations. Never hold a slot across a callback.
+template<LuaObject::Metamethod Op, class Base>
+LUAX_FORCE_INLINE void LuaMemberCache::update_integer(const Base& receiver, long long operand) {
+	auto* base = get_object(receiver);
+	using Method = LuaObject::Metamethod;
+	static_assert(Op == Method::Add || Op == Method::Sub || Op == Method::Mul);
+	if (const auto* slot = own_slot(base); slot && slot->is_number()) [[likely]] {
+		if constexpr (Op == Method::Add) *value = *slot + operand;
+		if constexpr (Op == Method::Sub) *value = *slot - operand;
+		if constexpr (Op == Method::Mul) *value = *slot * operand;
+		base->note_value_mutation();
+		return;
+	}
+	update_integer_slow(receiver, operand, Op);
 }
 
 inline LuaValue operator/(const LuaValue& a, const LuaValue& b) {

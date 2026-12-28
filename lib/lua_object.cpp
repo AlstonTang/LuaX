@@ -850,6 +850,32 @@ void LuaMemberCache::set_slow(LuaObject* base, const LuaValue& new_value) {
 	(void)cache_own_slot(base, find_own(base));
 }
 
+void LuaMemberCache::update_integer_slow(const LuaValue& receiver, long long operand, LuaObject::Metamethod op) {
+	// Keep the original receiver alive for the read. Resolve the write from
+	// the local again after __index or arithmetic callbacks can rebind it.
+	const LuaValue owner = receiver;
+	const LuaValue current = get(owner);
+	if (op == LuaObject::Metamethod::Add) {
+		set(receiver, current + operand);
+	} else if (op == LuaObject::Metamethod::Sub) {
+		set(receiver, current - operand);
+	} else {
+		set(receiver, current * operand);
+	}
+}
+
+LuaValue LuaAccessCache::integer_miss(LuaObject* base, long long index) {
+	const LuaValue lookup_key(index);
+	if (matches(base) && key.raw_data() == lookup_key.raw_data()) return *value;
+	return get_slow(base, lookup_key);
+}
+
+LuaValue LuaAccessCache::integer_miss(const LuaValue& base, long long index) {
+	if ((base.raw_data() & TAG_MASK) == TAG_OBJECT)
+		return integer_miss(base.get<LuaObject*>(), index);
+	return lua_get_member(base, LuaValue(index));
+}
+
 LuaValue LuaAccessCache::get_slow(LuaObject* base, const LuaValue& lookup_key) {
 	initialized = false;
 	object = nullptr;

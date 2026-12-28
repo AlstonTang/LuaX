@@ -61,6 +61,27 @@ check(fill[1] == "initial" and fill[1] ~= "initial", "mutating __index on compar
 if fill[2] then hits = hits + 1 end
 check(hits == 4 and fill[2] == "changed", "mutating __index on truth test")
 
+-- A nested read borrows the row only when both subscripts hit. Missing
+-- elements can invoke callbacks that remove the row or return a fresh one.
+local function column(rows) return rows[1][2] end
+local rows_for_lookup = {}
+rows_for_lookup[1] = setmetatable({41}, {__index = function(row, key)
+    rows_for_lookup[1] = nil
+    collectgarbage("collect")
+    return row[1] + key
+end})
+check(column(rows_for_lookup) == 43 and rows_for_lookup[1] == nil, "inner lookup can remove its row")
+local lazy_rows = setmetatable({}, {__index = function(_, key) return {key, key * 12} end})
+check(column(lazy_rows) == 12, "outer lookup returns temporary row")
+rows_for_lookup[1] = {7, 42}
+check(column(rows_for_lookup) == 42, "nested own array hit")
+local sparse_row = {}
+sparse_row[500] = 13
+local index_rows = {sparse_row}
+check(index_rows[1][500] == 13, "sparse nested lookup")
+sparse_row[500] = 17
+check(index_rows[1][500] == 17, "sparse nested mutation")
+
 local function read_key(obj, key) return obj[key] end
 local function write_key(obj, key, value) obj[key] = value end
 local keyed = {}
@@ -188,6 +209,89 @@ local function replace_receiver()
 end
 check(original_receiver:plus(replace_receiver()) == 5, "receiver before argument side effects")
 check(make_receiver(7):plus(2) == 9, "temporary receiver stays alive")
+
+-- One update site must handle own numbers, inherited values, and reentrant
+-- callbacks that replace the slot before the assignment.
+local function bump(row)
+    row.count = row.count + 2
+end
+local function scale(row)
+    row.count = row.count * 3
+    row.count = row.count - 1
+end
+local stats_row = {count = 3}
+bump(stats_row)
+bump(stats_row)
+scale(stats_row)
+check(stats_row.count == 20, "integer field update")
+local float_row = {count = 0.5}
+bump(float_row)
+scale(float_row)
+check(float_row.count == 6.5, "float field update")
+local rebound_row = {count = 4}
+rebound_row.count = rebound_row.count + 1
+local first_count = rebound_row.count
+rebound_row = {count = 12}
+rebound_row.count = rebound_row.count * 2
+check(first_count == 5 and rebound_row.count == 24, "updates across a local rebinding")
+local inherited_count = setmetatable({}, {__index = {count = 14}})
+bump(inherited_count)
+check(rawget(inherited_count, "count") == 16, "write own field after inherited read")
+local update_state = {reads = 0, writes = 0, result = 0}
+local redirected_count = setmetatable({}, {
+    __index = function(_, key)
+        update_state.reads = update_state.reads + 1
+        return 4
+    end,
+    __newindex = function(_, key, value)
+        update_state.writes = update_state.writes + 1
+        update_state.result = value
+    end,
+})
+bump(redirected_count)
+bump(redirected_count)
+check(update_state.reads == 2 and update_state.writes == 2 and update_state.result == 6,
+    "one read and one write per update")
+local callback_row = {count = 1}
+bump(callback_row)
+callback_row.count = setmetatable({}, {__add = function(_, n)
+    callback_row.count = nil
+    for j = 1, 16 do callback_row["field" .. j] = j end
+    return 30 + n
+end})
+bump(callback_row)
+check(callback_row.count == 32 and callback_row.field16 == 16, "layout changed during __add")
+
+-- One direct local can have native and boxed call sites. Missing arguments
+-- use defaults, zero is truthy, and surplus arguments still run once.
+local function weighted(a, b) return (a or 3) * 2 + (b or 7) end
+local function spread(n) return n, n + 1, n * 2 end
+local function tick()
+    update_state.reads = update_state.reads + 1
+    return 99
+end
+local int_arg = 4
+local float_arg = 1.5
+check(weighted(int_arg) == 15 and weighted(0, 0) == 0, "numeric defaults and zero")
+check(weighted() == 13 and weighted(false, false) == 13, "omitted and boxed arguments")
+check(weighted(float_arg, int_arg) == 7 and weighted(int_arg, float_arg) == 9.5, "mixed calls")
+check(weighted(int_arg, 1, tick(), 0) == 9 and update_state.reads == 3, "surplus arguments")
+local one, two, three, four = spread(int_arg)
+check(one == 4 and two == 5 and three == 8 and four == nil, "packed numeric returns")
+local wrapped = setmetatable({}, {__mul = function(_, n) return n * 4 end})
+check(weighted(wrapped, 2) == 10, "boxed arithmetic fallback")
+
+local scalar_object = setmetatable({}, {
+    __sub = function(a, b)
+        if type(a) == "number" then return a - 10 end
+        return 10 - b
+    end,
+    __add = function(_, b) return b + 20 end,
+    __mul = function(a, _) return a * 30 end,
+})
+check(scalar_object - 3 == 7 and 3 - scalar_object == -7, "integer subtraction order")
+check(scalar_object - 1.5 == 8.5 and 1.5 - scalar_object == -8.5, "float subtraction order")
+check(scalar_object + 1.5 == 21.5 and 1.5 * scalar_object == 45, "float arithmetic fallback")
 
 -- Array loads keep these operands boxed across integer, float and mixed pairs.
 local nums = {-7, 3, 2.5, -0.5, -140737488355328, 140737488355327}

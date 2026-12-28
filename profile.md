@@ -544,3 +544,70 @@ Lua 5.4 measured 185.50 and 148.84 ms in this run. The formatted interpreter
 time varied across runs. Both modes produced byte-identical output between
 the new build and Lua 5.4. Peak RSS remained higher for LuaX at 41.0 versus
 26.6 MiB formatted and 38.6 versus 25.0 MiB raw.
+
+## Numeric calls, field updates and nested array reads (2026-12-28)
+
+The baseline is commit `4100b00`. Each build used its own headers, executable
+and adjacent runtime with default optimization. Compiled program timings
+are median CPU milliseconds over 11 runs after one warm-up, alternating
+order and checking matching numerical results. The standard runtime and
+modernization groups use one million iterations and seed 101.
+
+A direct local function with a single arithmetic return can use native
+operands at a call site even when other calls omit arguments. The generated
+code still evaluates surplus arguments. Synchronous numeric field updates
+with literal operands check an own slot once. Nested array reads can borrow
+the row until an operation might invoke Lua. The new benchmark in
+`benchmarks/numeric_updates.lua` covers these operations separately.
+
+| Workload | Before (ms) | Updated (ms) | Time change |
+|---|---:|---:|---:|
+| Calls | 18.128 | 8.520 | -53.00% |
+| Tables | 11.051 | 10.718 | -3.01% |
+| Methods | 13.549 | 15.103 | +11.47% |
+| Metatables | 21.524 | 18.817 | -12.58% |
+| Mixed | 110.151 | 95.786 | -13.04% |
+| Closures | 6.473 | 6.561 | +1.36% |
+| Allocations | 66.752 | 65.521 | -1.84% |
+| Multi return | 17.934 | 15.805 | -11.87% |
+| Counter | 16.641 | 8.559 | -48.57% |
+| Scatter | 93.045 | 68.370 | -26.52% |
+| Defaults | 69.490 | 27.261 | -60.77% |
+| Nested | 15.479 | 10.578 | -31.66% |
+| Fields | 20.440 | 19.772 | -3.27% |
+| Tags | 8.442 | 8.043 | -4.73% |
+| Array | 3.697 | 3.652 | -1.22% |
+
+The geometric mean of the five standard runtime time ratios was 0.827.
+Methods regressed despite the gain on mixed work. All 11 standard and
+modernization groups beat Lua 5.4 in the separate seven-run comparison,
+including methods at 1.18×. The benchmark gate and checksum checks passed.
+
+Counter, scatter and defaults use three million iterations. Nested uses
+20,000 passes over 128 rows. In a separate seven-run comparison Lua 5.4
+took 24.73, 45.67, 110.84 and 16.80 ms respectively. Scatter remains
+slower than the interpreter. Fields, tags and array use 2,500 passes of
+`record_access.lua`.
+
+### Self-transpilation
+
+Each engine translated the current tree into a fresh directory with
+`-t`. The updated compiler and Lua 5.4 generated identical files in both
+modes. The old binary used its earlier code generator. Wall medians for
+11 runs include startup and exit and exclude C++ compilation.
+
+| Output | Previous LuaX | Updated LuaX | Lua 5.4 | Updated peak RSS | Lua peak RSS |
+|---|---:|---:|---:|---:|---:|
+| Formatted | 176.96 ms | 179.68 ms | 180.51 ms | 41.2 MiB | 27.0 MiB |
+| Raw | 164.74 ms | 165.65 ms | 150.56 ms | 39.0 MiB | 25.5 MiB |
+
+A separate nine-run stage profile measured formatted AST construction
+at 29.64 ms in LuaX versus 22.41 ms in Lua 5.4 and C++ generation at
+95.44 versus 80.99 ms. Tokenization took 9.23 versus 26.93 ms and source
+formatting took 15.26 versus 26.59 ms. The wall interval from the completion
+message to exit was 12.57 versus 7.44 ms.
+
+The runtime test for a receiver rebound inside `__index` passes when the
+callback references the same binding. An existing limitation persists in
+both builds for escaped Lua closures that capture a local by value. In that
+case rebinding inside the closure can leave the outer local unchanged.

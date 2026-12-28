@@ -668,6 +668,14 @@ local function native_integer_index(ctx, node)
 		(node[1] == "identifier" and ctx:get_variable_cpp_type(node[3]) == "long long")
 end
 
+local integer_ops = { ["+"] = "lua_int_add", ["-"] = "lua_int_sub", ["*"] = "lua_int_mul" }
+local function emit_arithmetic(op, left, right, tp)
+	if tp == "long long" then
+		return integer_ops[op] .. "(" .. left .. ", " .. right .. ")", tp
+	end
+	return "(" .. left .. " " .. op .. " " .. right .. ")", tp
+end
+
 register_handler("binary_expression", function(ctx, node, depth)
 	local operator = node[2]
 	
@@ -851,15 +859,8 @@ register_handler("binary_expression", function(ctx, node, depth)
 		end
 	end
 
-	if operator == "+" then
-		if math_type == "long long" then return "lua_int_add(" .. left .. ", " .. right .. ")", math_type end
-		return "(" .. left .. " + " .. right .. ")", math_type
-	elseif operator == "-" then
-		if math_type == "long long" then return "lua_int_sub(" .. left .. ", " .. right .. ")", math_type end
-		return "(" .. left .. " - " .. right .. ")", math_type
-	elseif operator == "*" then
-		if math_type == "long long" then return "lua_int_mul(" .. left .. ", " .. right .. ")", math_type end
-		return "(" .. left .. " * " .. right .. ")", math_type
+	if integer_ops[operator] then
+		return emit_arithmetic(operator, left, right, math_type)
 	elseif operator == "/" then
 		return "(" .. left .. " / " .. right .. ")", "double"
 	elseif operator == "//" then
@@ -997,6 +998,18 @@ end)
 register_handler("table_index_expression", function(ctx, node, depth, opts)
 	local base_node = node[5][1]
 	local index_node = node[5][2]
+	-- A literal second subscript is independent of any __index effects
+	-- during the first read. Keep the owning path for resumable lookups.
+	if not ctx.async_mode and not opts.condition and not opts.compare_string and
+		index_node[1] == "integer" and base_node[1] == "table_index_expression" and
+		native_integer_index(ctx, base_node[5][2]) then
+		local rows = translate_node(ctx, base_node[5][1], depth + 2)
+		local row = translate_node(ctx, base_node[5][2], depth + 2)
+		local outer = ctx:get_dynamic_access_cache()
+		local inner = ctx:get_dynamic_access_cache()
+		return outer .. ".get_nested_integer(" .. rows .. ", " .. row .. ", " .. inner ..
+			", " .. cpp_integer_literal(index_node[2]) .. ")"
+	end
 	local translated_base = translate_node(ctx, base_node, depth + 1)
 	local translated_index = translate_node(ctx, index_node, depth + 1)
 	if ctx.async_mode and node:meta().resumable_access then
@@ -1328,6 +1341,63 @@ StringMethodHandlers["match"] = function(ctx, node, base_node, depth, opts) retu
 StringMethodHandlers["find"] = function(ctx, node, base_node, depth, opts) return handle_string_method("find", ctx, node, base_node, depth, opts) end
 StringMethodHandlers["gsub"] = function(ctx, node, base_node, depth, opts) return handle_string_method("gsub", ctx, node, base_node, depth, opts) end
 
+-- A small direct function may be called with several signatures. Specialize
+-- only a single, pure return at the call site, where the actual argument
+-- representations are known. Keep boxed calls for captures and side effects.
+local function numeric_return(expr, bindings)
+	local tag = expr[1]
+	if tag == "integer" then return cpp_integer_literal(expr[2]), "long long" end
+	if tag == "identifier" then
+		local param = bindings[expr[3]]
+		if param then return param.code, param.tp end
+	end
+	if tag ~= "binary_expression" then return end
+	local op = expr[2]
+	local left, right = expr[5][1], expr[5][2]
+	if op == "or" and left[1] == "identifier" then
+		local param = bindings[left[3]]
+		if not param then return end
+		if param.code then return param.code, param.tp end
+		return numeric_return(right, bindings)
+	end
+	if not integer_ops[op] then return end
+	local a, at = numeric_return(left, bindings)
+	if not a then return end
+	local b, bt = numeric_return(right, bindings)
+	if not b then return end
+	local tp = (at == "long long" and bt == "long long") and "long long" or "double"
+	return emit_arithmetic(op, a, b, tp)
+end
+
+local function numeric_argument_type(ctx, arg)
+	if arg[1] == "integer" then return "long long" end
+	if arg[1] == "identifier" then
+		local tp = ctx:get_variable_cpp_type(arg[3])
+		if tp == "long long" or tp == "double" then return tp end
+	end
+end
+
+local function specialize_numeric_call(ctx, info, node, arguments)
+	if not info.simple_returns or ctx.async_mode then return end
+	local bindings = {}
+	for i, param in ipairs(info.parameters) do
+		local arg = node[5][i + 1]
+		local tp = arg and numeric_argument_type(ctx, arg)
+		if arg and not tp then return end
+		bindings[param[3]] = { code = arguments[i], tp = tp }
+	end
+	local results = {}
+	for i, expr in ipairs(info.simple_returns) do
+		local code = numeric_return(expr, bindings)
+		if not code then return end
+		results[i] = code
+	end
+	if info.packed_return then
+		return "std::array<LuaValue, " .. #results .. ">{" .. table.concat(results, ", ") .. "}"
+	end
+	return "LuaValue(" .. results[1] .. ")"
+end
+
 register_handler("call_expression", function(ctx, node, depth, opts)
 	local func_node = node[5][1]
 	local coroutine_member
@@ -1480,18 +1550,22 @@ register_handler("call_expression", function(ctx, node, depth, opts)
 		if (not opts.multiret or unpack_locally) and not is_vector and direct_callable_info.has_specialized then
 			-- Use the specialized lambda for single-return, small arity calls
 			local specialized_args = args_code
+			local actual_args = arg_list
 			if num_args ~= direct_callable_info.arity then
 				local evaluated = {}
 				for i = 1, num_args do
 					local temp = "call_arg_" .. ctx:get_unique_id()
-					ctx:add_statement("LuaValue " .. temp .. " = " .. arg_list[i] .. ";\n")
+					local tp = numeric_argument_type(ctx, node[5][i + 1]) or "LuaValue"
+					ctx:add_statement(tp .. " " .. temp .. " = " .. arg_list[i] .. ";\n")
 					evaluated[i] = temp
 				end
+				actual_args = evaluated
 				local adapted = {}
 				for i = 1, direct_callable_info.arity do adapted[i] = evaluated[i] or "LuaValue()" end
 				specialized_args = table.concat(adapted, ", ")
 			end
-			local call_expr = direct_callable_info.specialized_name .. "(" .. specialized_args .. ")"
+			local call_expr = specialize_numeric_call(ctx, direct_callable_info, node, actual_args) or
+				(direct_callable_info.specialized_name .. "(" .. specialized_args .. ")")
 			local result_type = direct_callable_info.native_signature and direct_callable_info.native_signature.return_type or "LuaValue"
 			if unpack_locally then return call_expr, "packed_results" end
 			if packed and not opts.discard then call_expr = "std::move(" .. call_expr .. "[0])" end
@@ -1948,6 +2022,22 @@ register_handler("local_declaration", function(ctx, node, depth, opts)
 	return cpp_code
 end)
 
+-- Match one local field read followed by a write to the same field. A
+-- literal operand cannot mutate the receiver between the two operations.
+local field_updates = { ["+"] = "Add", ["-"] = "Sub", ["*"] = "Mul" }
+local function translate_field_update(ctx, target, expr, depth)
+	if target[1] ~= "member_expression" or expr[1] ~= "binary_expression" then return end
+	local operation = field_updates[expr[2]]
+	local left, right = expr[5][1], expr[5][2]
+	if not operation or left[1] ~= "member_expression" or right[1] ~= "integer" then return end
+	local base, member = target[5][1], target[5][2][3]
+	if base[1] ~= "identifier" or not ctx:is_declared(base[3]) or
+		left[5][1][1] ~= "identifier" or left[5][1][3] ~= base[3] or left[5][2][3] ~= member then return end
+	local receiver = translate_node(ctx, base, depth + 1)
+	return ctx:get_member_access_cache(member) .. ".update_integer<LuaObject::Metamethod::" ..
+		operation .. ">(" .. receiver .. ", " .. cpp_integer_literal(right[2]) .. ");\n"
+end
+
 register_handler("assignment", function(ctx, node, depth)
 	local var_list_node = node[5][1]
 	local expr_list_node = node[5][2]
@@ -1957,6 +2047,11 @@ register_handler("assignment", function(ctx, node, depth)
 	
 	local cpp_code = ctx:flush_statements()
 	
+	if not ctx.async_mode and num_vars == 1 and num_exprs == 1 then
+		local update = translate_field_update(ctx, var_list_node[5][1], expr_list_node[5][1], depth)
+		if update then return cpp_code .. update end
+	end
+
 	local function_call_results_var = nil
 	local has_function_call_expr = false
 	local first_call_expr_index = -1
@@ -2447,7 +2542,7 @@ end)
 
 function TranslatorContext:emit_direct_local_function(node, depth, name, native_signature, stack_capture)
 	local ctx = self
-	local packed_return
+	local packed_return, simple_returns
 	local body = node[5][2][5] or empty_table
 	if #body == 1 and body[1][1] == "return_statement" and body[1][5] and body[1][5][1] then
 		local values = body[1][5][1][5] or empty_table
@@ -2457,6 +2552,7 @@ function TranslatorContext:emit_direct_local_function(node, depth, name, native_
 			packed_return = count
 			native_signature = nil
 		end
+		if count == 1 or packed_return then simple_returns = values end
 	end
 	local var_lambda, spec_lambda, arity, environment_name, sync_lambda =
 		translate_function_body(ctx, node, depth, native_signature, stack_capture, packed_return)
@@ -2465,6 +2561,8 @@ function TranslatorContext:emit_direct_local_function(node, depth, name, native_
 	local spec_name = cpp_name .. "_spec_" .. ctx:get_unique_id()
 	local declaration = {
 		is_direct_callable = true,
+		simple_returns = not native_signature and simple_returns,
+		parameters = node[5][1][5] or empty_table,
 		has_specialized = spec_lambda ~= nil,
 		packed_return = packed_return,
 		specialized_name = spec_name,

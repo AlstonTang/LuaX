@@ -67,6 +67,26 @@ int main() {
 	}
 	assert_full_collection(baseline);
 
+	// A field update can rebind its target during the read. Keep the original
+	// table alive for __index, then resolve the write from the new binding.
+	{
+		LuaValue receiver = LuaObject::create();
+		LuaValue replacement = LuaObject::create();
+		LuaValue meta = LuaObject::create();
+		meta.get<LuaObject*>()->set("__index", LuaValue(make_lua_callable(
+			[&](const LuaValue* args, size_t count, LuaValueVector& out) {
+				assert(count == 2);
+				receiver = replacement;
+				assert(args[0].get<LuaObject*>() != replacement.get<LuaObject*>());
+				out.assign_one(7LL);
+			})));
+		receiver.get<LuaObject*>()->set_metatable(meta.get<LuaObject*>());
+		LuaMemberCache cache("count");
+		cache.update_integer<LuaObject::Metamethod::Add>(receiver, 2);
+		assert(cache.get(replacement).get<long long>() == 9);
+	}
+	assert_full_collection(baseline);
+
 	// Empty and two-element tables fit both array slots in the table block.
 	// Moving from an inline property to overflow must not disturb the array.
 	for (bool literal : {false, true}) {
