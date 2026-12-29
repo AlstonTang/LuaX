@@ -11,6 +11,8 @@ On December 28, 2026, compiled LuaX reached [milestone M1](../README.md#mileston
 It translated its own sources in less time than Lua 5.4.6 in both raw and
 formatted mode. The [performance record](../profile.md#generic-iteration-and-nested-helpers-2026-12-28)
 reports the 15-run comparison and a separate 13-run stage profile.
+The [M2 comparison](../profile.md#smaller-tables-and-faster-lookups-2026-12-29)
+also measures peak resident memory against a preserved M1 build.
 
 To repeat the stage profile, run the following from the repository root
 on Linux with Python 3.9+, GNU `stdbuf` and the usual LuaX build tools.
@@ -188,8 +190,30 @@ work=$(mktemp -d "$PWD/.luax-cache/tmp/tables.XXXXXX")
 ./build/luax benchmarks/table_lifetime.lua -k -b "$work/build" -o "$work/tables"
 for mode in pairs grow cycle; do
     /usr/bin/time -f '%M KiB' "$work/tables" 120000 "$mode"
+    /usr/bin/time -f '%M KiB' lua5.4 benchmarks/table_lifetime.lua 120000 "$mode"
 done
 ```
+
+## Shared metatables
+
+`shared_metatable.lua` constructs 120,000 live instances sharing one
+metatable. It changes an inherited field before each of four passes.
+The expected sum is 1,200,000. The last column gives CPU seconds for
+construction and all four passes. GNU time measures peak process RSS
+through exit, including any cleanup after the timed loop.
+
+```bash
+mkdir -p .luax-cache/tmp
+export TMPDIR="$PWD/.luax-cache/tmp"
+work=$(mktemp -d "$TMPDIR/shared.XXXXXX")
+./build/luax benchmarks/shared_metatable.lua -k -b "$work/build" -o "$work/shared"
+/usr/bin/time -f '%M KiB' "$work/shared" 120000
+/usr/bin/time -f '%M KiB' lua5.4 benchmarks/shared_metatable.lua 120000
+```
+
+For comparisons across revisions, build each program with that revision's
+headers and keep its matching `liblua5.4.so.0` beside it. Warm up each
+program once, alternate run order and compare the medians of 11 runs.
 
 ## Record and array access
 

@@ -406,6 +406,15 @@ check(weighted(float_arg, int_arg) == 7 and weighted(int_arg, float_arg) == 9.5,
 check(weighted(int_arg, 1, tick(), 0) == 9 and update_state.reads == 3, "surplus arguments")
 local one, two, three, four = spread(int_arg)
 check(one == 4 and two == 5 and three == 8 and four == nil, "packed numeric returns")
+local function keep_pair()
+    local left, right = spread(7)
+    return function() return left + right end
+end
+local negative_input = -1
+local negative, changed, doubled, extra = spread(negative_input)
+changed = 8
+check(negative and negative + changed + doubled == 5 and extra == nil, "reassigned numeric return")
+check(keep_pair()() == 15, "captured numeric returns")
 local wrapped = setmetatable({}, {__mul = function(_, n) return n * 4 end})
 check(weighted(wrapped, 2) == 10, "boxed arithmetic fallback")
 
@@ -462,5 +471,39 @@ check(setmetatable({}, {}) == setmetatable({}, { __eq = function() return true e
       "right equality metamethod")
 arithmetic_mt.__add = function(x, y) return x.n * 100 + y.n end
 check(a + b == 802, "mutated arithmetic metamethod")
+
+local function check_bounds()
+    local up, down, half = 0, 0, 0
+    for i = -3, -1.2 do up = up + i end
+    for i = 3, 1.2, -1 do down = down + i end
+    for i = 1, 2.1, 0.5 do half = half + i end
+    check(up == -5 and down == 5 and half == 4.5, "fractional loop limits and steps")
+end
+check_bounds()
+
+local function read_row(rows, key) return rows[key][1] end
+local rows = {plain = {10}, {20}}
+rows.callback = setmetatable({value = 30}, {
+    __index = function(row)
+        rows.callback = nil
+        collectgarbage()
+        return row.value
+    end,
+})
+check(read_row(rows, "plain") == 10 and read_row(rows, 1) == 20, "boxed row keys")
+check(read_row(rows, "callback") == 30 and rows.callback == nil, "row removed during read")
+
+local function check_fields()
+    local records = {{n = 1}, {a = 10, n = 2}, {other = 3}}
+    setmetatable(records[3], {__index = function(row)
+        records[3] = nil
+        collectgarbage()
+        return row.other
+    end})
+    local total = 0
+    for i = 1, 3 do total = total + records[i].n end
+    check(total == 6 and records[3] == nil, "row field layout and removal during read")
+end
+check_fields()
 
 print("runtime fast-path tests passed")

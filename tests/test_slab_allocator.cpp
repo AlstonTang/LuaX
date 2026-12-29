@@ -35,6 +35,23 @@ int main() {
 	}
 	assert(LuaObjectPool::page_count() <= pages_before + 2);
 
+	// Fill more than one page per class and use the entire payload.
+	// Unsized frees must still identify the owning page and bucket.
+	for (auto size : LuaObjectPool::BUCKET_SIZES) {
+		blocks.clear();
+		for (std::size_t i = 0; i <= LuaObjectPool::PAGE_BYTES / size; ++i) {
+			auto* data = static_cast<unsigned char*>(LuaObjectPool::allocate(size));
+			assert(reinterpret_cast<std::uintptr_t>(data) % LuaObjectPool::ALIGNMENT == 0);
+			assert(!LuaObjectPool::is_fallback_allocation(data));
+			data[size - 1] = static_cast<unsigned char>(i);
+			blocks.push_back(data);
+		}
+		for (std::size_t i = 0; i < blocks.size(); ++i) {
+			assert(static_cast<unsigned char*>(blocks[i])[size - 1] == static_cast<unsigned char>(i));
+			LuaObjectPool::deallocate(blocks[i]);
+		}
+	}
+
 	void* oversized = LuaObjectPool::allocate(4096);
 	assert(LuaObjectPool::is_fallback_allocation(oversized));
 	LuaObjectPool::deallocate(oversized, 4096);

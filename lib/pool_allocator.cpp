@@ -23,24 +23,21 @@ namespace {
 #define LUA_POOL_UNLIKELY(x) (x)
 #endif
 
-constexpr std::uint64_t ALLOCATION_MAGIC = 0x4C756158536C6162ULL;
-constexpr std::uint64_t FALLBACK_MAGIC = 0x4C75615846616C6CULL;
+// All slab payloads are aligned to ALIGNMENT but offset by ALIGNMENT
+// from a double-aligned address. Fallback allocations are double-aligned.
+// The distinction survives an unsized delete, including on a remote thread.
+constexpr size_t FALLBACK_ALIGNMENT = 2 * LuaObjectPool::ALIGNMENT;
+constexpr size_t PAGE_BYTES = LuaObjectPool::PAGE_BYTES;
+static_assert((PAGE_BYTES & (PAGE_BYTES - 1)) == 0);
+static_assert([] {
+	for (auto size : LuaObjectPool::BUCKET_SIZES)
+		if (size % FALLBACK_ALIGNMENT != 0) return false;
+	return true;
+}());
 
-struct Page;
-
-// Slabs share their size class through the page. Fallback blocks need only
-// their alignment to recover the base of the aligned allocation.
-struct alignas(std::max_align_t) AllocationHeader {
-	std::uint64_t magic;
-	union {
-		Page* page;
-		std::size_t alignment;
-	};
-};
-
-constexpr std::size_t HEADER_BYTES =
-	(sizeof(AllocationHeader) + LuaObjectPool::ALIGNMENT - 1) &
-	~(LuaObjectPool::ALIGNMENT - 1);
+bool is_fallback(const void* pointer) noexcept {
+	return reinterpret_cast<std::uintptr_t>(pointer) % FALLBACK_ALIGNMENT == 0;
+}
 
 struct FreeNode {
 	FreeNode* next;
@@ -49,7 +46,6 @@ struct FreeNode {
 struct Page {
 	Page* next_available{nullptr};
 	Page* previous_available{nullptr};
-	void* memory{nullptr};
 	unsigned char* next_block{nullptr};
 	FreeNode* free{nullptr};
 	std::size_t live{0};
@@ -102,28 +98,18 @@ std::size_t bucket_index(std::size_t size) noexcept {
 	return size <= 512 ? 6 : 7;
 }
 
-AllocationHeader* header_from_payload(void* pointer) noexcept {
-	return reinterpret_cast<AllocationHeader*>(
-		static_cast<unsigned char*>(pointer) - HEADER_BYTES);
-}
-
-const AllocationHeader* header_from_payload(const void* pointer) noexcept {
-	return reinterpret_cast<const AllocationHeader*>(
-		static_cast<const unsigned char*>(pointer) - HEADER_BYTES);
-}
-
-constexpr std::size_t align_up(std::size_t value, std::size_t alignment) noexcept {
-	return (value + alignment - 1) & ~(alignment - 1);
+Page* page_of(void* pointer) noexcept {
+	const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+	return reinterpret_cast<Page*>(address & ~(PAGE_BYTES - 1));
 }
 
 void* allocate_fallback(std::size_t size, std::size_t alignment) {
-	alignment = std::max(alignment, LuaObjectPool::ALIGNMENT);
-	const auto prefix = align_up(HEADER_BYTES, alignment);
-	if (size > SIZE_MAX - prefix) throw std::bad_alloc();
+	alignment = std::max(alignment, FALLBACK_ALIGNMENT);
+	if (size > SIZE_MAX - alignment) throw std::bad_alloc();
 	auto* base = static_cast<unsigned char*>(
-		::operator new(prefix + size, std::align_val_t(alignment)));
-	auto* payload = base + prefix;
-	new (payload - HEADER_BYTES) AllocationHeader{FALLBACK_MAGIC, {.alignment = alignment}};
+		::operator new(alignment + size, std::align_val_t(alignment)));
+	auto* payload = base + alignment;
+	new (payload - sizeof(size_t)) size_t(alignment);
 	return payload;
 }
 
@@ -132,15 +118,23 @@ void* allocate_page_memory([[maybe_unused]] Manager& state) {
 	if (state.retired_count != 0) {
 		return reinterpret_cast<void*>(state.retired_pages[--state.retired_count]);
 	}
-	void* memory = mmap(
-		nullptr, LuaObjectPool::PAGE_BYTES, PROT_READ | PROT_WRITE,
+	// Map a small batch and trim the ends to a slab boundary. Unused
+	// pages share the same bounded reserve as reclaimed slabs.
+	constexpr size_t batch = 8;
+	constexpr size_t bytes = (batch + 1) * PAGE_BYTES;
+	void* memory = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
 		MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
 	if (memory == MAP_FAILED) throw std::bad_alloc();
-	return memory;
+	const auto raw = reinterpret_cast<std::uintptr_t>(memory);
+	const auto start = (raw + PAGE_BYTES - 1) & ~(PAGE_BYTES - 1);
+	const auto end = start + batch * PAGE_BYTES;
+	if (start != raw) (void)munmap(memory, start - raw);
+	(void)munmap(reinterpret_cast<void*>(end), raw + bytes - end);
+	for (size_t i = batch - 1; i > 0; --i)
+		state.retired_pages[state.retired_count++] = start + i * PAGE_BYTES;
+	return reinterpret_cast<void*>(start);
 #else
-	return ::operator new(
-		LuaObjectPool::PAGE_BYTES,
-		std::align_val_t(LuaObjectPool::ALIGNMENT));
+	return ::operator new(PAGE_BYTES, std::align_val_t(PAGE_BYTES));
 #endif
 }
 
@@ -174,7 +168,7 @@ void release_page_memory([[maybe_unused]] Manager& state, void* memory) noexcept
 	(void)munmap(memory, LuaObjectPool::PAGE_BYTES);
 #else
 	::operator delete(
-		memory, std::align_val_t(LuaObjectPool::ALIGNMENT));
+		memory, std::align_val_t(PAGE_BYTES));
 #endif
 }
 
@@ -192,17 +186,13 @@ void remove_available(Bucket& bucket, Page* page) noexcept {
 }
 
 Page* refill(Manager& state, Bucket& bucket, std::size_t index) {
-	auto* page = new Page();
-	try {
-		page->memory = allocate_page_memory(state);
-	} catch (...) {
-		delete page;
-		throw;
-	}
+	constexpr size_t first = ((sizeof(Page) + FALLBACK_ALIGNMENT - 1) /
+		FALLBACK_ALIGNMENT) * FALLBACK_ALIGNMENT + LuaObjectPool::ALIGNMENT;
+	auto* page = new (allocate_page_memory(state)) Page();
 	page->bucket_index = static_cast<std::uint16_t>(index);
-	page->stride = align_up(HEADER_BYTES + LuaObjectPool::BUCKET_SIZES[index], LuaObjectPool::ALIGNMENT);
-	page->capacity = LuaObjectPool::PAGE_BYTES / page->stride;
-	page->next_block = static_cast<unsigned char*>(page->memory);
+	page->stride = LuaObjectPool::BUCKET_SIZES[index];
+	page->capacity = (PAGE_BYTES - first) / page->stride;
+	page->next_block = reinterpret_cast<unsigned char*>(page) + first;
 	luax_alloc_stats::record_page_allocate(LuaObjectPool::PAGE_BYTES);
 	add_available(bucket, page);
 	++bucket.pages;
@@ -216,14 +206,13 @@ void reclaim_page(Manager& state, Bucket& bucket, Page* page) noexcept {
 	remove_available(bucket, page);
 	--bucket.pages;
 	--bucket.empty_pages;
-	release_page_memory(state, page->memory);
+	page->~Page();
+	release_page_memory(state, page);
 	luax_alloc_stats::record_page_deallocate();
-	delete page;
 }
 
 void release_slab(Manager& state, void* pointer) noexcept {
-	auto* header = header_from_payload(pointer);
-	Page* page = header->page;
+	Page* page = page_of(pointer);
 	if (!page || page->live == 0) return;
 	auto& bucket = state.buckets[page->bucket_index];
 	if (page->live == page->capacity) add_available(bucket, page);
@@ -277,10 +266,8 @@ void* LuaObjectPool::allocate(
 		page->free = node->next;
 		payload = node;
 	} else {
-		auto* block = page->next_block;
+		payload = page->next_block;
 		page->next_block += page->stride;
-		new (block) AllocationHeader{ALLOCATION_MAGIC, {.page = page}};
-		payload = block + HEADER_BYTES;
 	}
 	if (page->live++ == 0) --bucket.empty_pages;
 	if (page->live == page->capacity) remove_available(bucket, page);
@@ -289,28 +276,16 @@ void* LuaObjectPool::allocate(
 }
 
 void LuaObjectPool::deallocate(
-	void* pointer, std::size_t size, std::size_t alignment) noexcept {
+	void* pointer, std::size_t, std::size_t) noexcept {
 	if (!pointer) return;
-	auto* header = header_from_payload(pointer);
-	if (LUA_POOL_UNLIKELY(header->magic == FALLBACK_MAGIC)) {
+	if (LUA_POOL_UNLIKELY(is_fallback(pointer))) {
 		luax_alloc_stats::record_size_deallocate(BUCKET_COUNT);
-		const auto stored_alignment = header->alignment;
-		auto* base = static_cast<unsigned char*>(pointer) - align_up(HEADER_BYTES, stored_alignment);
-		::operator delete(base, std::align_val_t(stored_alignment));
+		auto* payload = static_cast<unsigned char*>(pointer);
+		const auto stored_alignment = *reinterpret_cast<const size_t*>(payload - sizeof(size_t));
+		::operator delete(payload - stored_alignment, std::align_val_t(stored_alignment));
 		return;
 	}
-	if (LUA_POOL_UNLIKELY(header->magic != ALLOCATION_MAGIC)) {
-		// Foreign memory should never normally reach the managed allocator,
-		// but sized global fallback keeps teardown defensive.
-		if (alignment > ALIGNMENT)
-			::operator delete(pointer, std::align_val_t(alignment));
-		else
-			::operator delete(pointer);
-		return;
-	}
-
-	(void)size;
-	luax_alloc_stats::record_size_deallocate(header->page->bucket_index);
+	luax_alloc_stats::record_size_deallocate(page_of(pointer)->bucket_index);
 	auto& state = manager();
 	if (LUA_POOL_UNLIKELY(!pool_owner)) {
 		try {
@@ -348,9 +323,7 @@ void LuaObjectPool::shutdown() noexcept {
 
 bool LuaObjectPool::is_fallback_allocation(
 	const void* pointer) noexcept {
-	if (!pointer) return false;
-	const auto* header = header_from_payload(pointer);
-	return header->magic == FALLBACK_MAGIC;
+	return pointer && is_fallback(pointer);
 }
 
 std::size_t LuaObjectPool::page_count() noexcept {

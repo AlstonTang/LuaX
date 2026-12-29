@@ -5,6 +5,33 @@ LuaX is a transpiler that converts Lua 5.4 source code into C++20, allowing you 
 
 ## Milestones
 
+### M2 in progress · December 29, 2026
+
+**M2 recorded lower median execution times than Lua 5.4.6 in all 29
+measured runtime cases** on the test machine. The narrowest lead was
+about 2% on `pairs`. Calls and closures still took longer than in M1.
+
+On x86-64, table headers shrank from 112 to 80 bytes. Objects
+now share a metamethod cache through their metatable, and the cycle
+collector no longer copies the entire graph of references.
+
+Compared with M1 on the same source tree, peak memory fell by **34%**
+in both self-transpilation modes. The following medians cover 15 runs
+from startup to exit, excluding C++ compilation.
+
+| Self-transpilation | M2 wall time | Lua 5.4.6 wall time | M2 peak RSS | Lua 5.4.6 peak RSS |
+|---|---:|---:|---:|---:|
+| Raw C++ | 130.21 ms | 152.19 ms | 25.5 MiB | 25.4 MiB |
+| Formatted C++ | 145.70 ms | 179.10 ms | 26.9 MiB | 27.1 MiB |
+
+Peak RSS for 120,000 instances sharing a metatable fell from 42.0 to
+17.2 MiB. Lua 5.4 used 15.0 MiB. See the [timings and remaining gaps](profile.md#smaller-tables-and-faster-lookups-2026-12-29)
+or [repeat the benchmark](benchmarks/README.md#shared-metatables).
+
+**Rebuild generated C++ programs with their matching runtime.** The
+internal table and string layouts changed. Keep each executable beside
+the `liblua5.4.so.0` from its build.
+
 ### M1 achieved · December 28, 2026
 
 **Compiled LuaX translated its own source faster than Lua 5.4.6 in both
@@ -20,7 +47,7 @@ Ubuntu 24.04. Timing covers startup through process exit, including file
 writes. C++ compilation is excluded. The raw lead was small. In a separate check, LuaX finished
 first in 10 of 13 raw runs and all 13 formatted runs.
 
-The latest changes to generic loops and nested function calls eliminated
+The M1 changes to generic loops and nested function calls eliminated
 892,850 retain/release pairs per raw run. These optimizations apply to
 compiled Lua programs generally. See the [performance record](profile.md#generic-iteration-and-nested-helpers-2026-12-28)
 or [run the comparison](benchmarks/README.md#self-transpilation).
@@ -62,9 +89,10 @@ or [run the comparison](benchmarks/README.md#self-transpilation).
 *   **Managed Memory**: Intrusive reference counting immediately reclaims
     acyclic objects, while deferred trial deletion collects unreachable cycles
     involving tables, metatables, closures, userdata, and suspended coroutine
-    frames. Table properties use compact open-addressed storage, and metamethod
-    cache storage is allocated only when a table has a metatable. A single-owner
-    64 KiB page-backed slab allocator serves tables, strings, callables, closure
+    frames. Small tables store their first field inline and promote to an
+    open-addressed map after eight fields or on hash iteration. Instances
+    share one lazy metamethod cache per metatable. A single-owner slab
+    allocator uses 64 KiB pages for tables, strings, callables, closure
     environments, userdata, result spills, coroutine objects and frames, and C
     API states. Oversized, over-aligned, shutdown-time, and foreign-thread
     allocations use a self-describing global fallback.
@@ -148,10 +176,10 @@ LuaX works by traversing the Lua AST (Abstract Syntax Tree) and generating equiv
     allocation-threshold driven, with `collectgarbage("collect")` available for
     a full pass. It is deliberately a hybrid collector rather than a complete
     tracing-GC replacement.
-*   **Performance varies by workload.** Lua 5.4 was faster on the
-    [custom iterator and nested lookup benchmarks](benchmarks/README.md#generic-iteration-and-nested-helpers).
-    Raw self-transpilation also used more peak memory with LuaX (38.2 MiB
-    versus 25.2 MiB with Lua 5.4).
+*   **Table capacity** is limited to 2,147,483,647 slots in the contiguous
+    array part. Larger sparse integer keys can still use the hash part.
+*   **Performance varies by workload.** See the [M2 measurements](profile.md#smaller-tables-and-faster-lookups-2026-12-29)
+    for timing and peak memory comparisons with Lua 5.4.
 
 ### Build System Philosophy
 

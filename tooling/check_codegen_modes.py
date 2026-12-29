@@ -82,6 +82,21 @@ def main() -> int:
             raise RuntimeError("nested caller lost the fixed-arity lookup helper")
         if b"std::tie(factor, row)" not in iterator_code:
             raise RuntimeError("direct local helper lost its stack captures")
+        if b"LuaRecursiveCallCell" in iterator_code:
+            raise RuntimeError("nonrecursive iterator allocated a recursive call cell")
+        if b".get_nested_key(" not in iterator_code:
+            raise RuntimeError("nested lookup lost its boxed key fast path")
+        if b"lua_integer_for_limit(" not in iterator_code:
+            raise RuntimeError("floating loop limit lost its integer control variable")
+
+        fast_dir = root / "fastpaths"
+        fast_dir.mkdir()
+        fast_files = generate(args.lua, pathlib.Path("tests/test_runtime_fastpaths.lua"), fast_dir)
+        fast_code = b"".join(path.read_bytes() for path in fast_files)
+        if b".get_row_field(" not in fast_code:
+            raise RuntimeError("indexed field read lost its checked offset lookup")
+        if b"std::make_tuple(" not in fast_code:
+            raise RuntimeError("numeric multiple returns lost their native values")
 
         async_files = generate(
             args.lua, pathlib.Path("tests/differential_lua54.lua"), async_dir

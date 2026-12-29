@@ -25,7 +25,20 @@ void assert_full_collection(std::size_t baseline) {
 } // namespace
 
 int main() {
-	static_assert(sizeof(LuaObject) <= 128, "LuaObject base layout exceeds 128 bytes");
+	static_assert(sizeof(LuaObject) <= 80, "LuaObject base layout exceeds 80 bytes");
+	assert(lua_integer_for_limit(-1.2, 1) == -2);
+	assert(lua_integer_for_limit(1.2, -1) == 2);
+	assert(lua_integer_for_limit(0x1p63, 1) == LLONG_MAX);
+	assert(!lua_integer_for_limit(0x1p63, -1));
+	assert(lua_integer_for_limit(-0x1p64, -1) == LLONG_MIN);
+	assert(!lua_integer_for_limit(-0x1p64, 1));
+	{
+		LuaTableArray array;
+		try {
+			array.reserve(size_t{1} << 31);
+			assert(false && "capacity must not overlap inline storage flag");
+		} catch (const std::length_error&) {}
+	}
 
 	(void)luax_gc_collect();
 	const auto baseline = luax_gc_live_count();
@@ -58,6 +71,31 @@ int main() {
 		owner = std::move(*child);
 		assert(owner.get<LuaObject*>() == expected);
 		assert(expected->get_ref_count() == 1);
+	}
+	assert_full_collection(baseline);
+
+	// An owned string can acquire a pooled key, then change in place on
+	// concatenation. Neither the old key nor a promoted map can alias it.
+	{
+		LuaValue owner = LuaObject::create();
+		auto* table = owner.get<LuaObject*>();
+		LuaValue key(std::string("key"));
+		table->set_item(key, 1LL);
+		assert(table->get_item(key).get<long long>() == 1);
+		const LuaValue suffix("!");
+		key = lua_concat(std::move(key), suffix);
+		assert(table->get_item(key).is_nil());
+		table->set_item(key, 2LL);
+		for (long long i = 0; i < 12; ++i) table->set_item(LuaValue("field" + std::to_string(i)), i);
+		assert(table->get_item(key).get<long long>() == 2);
+		assert(table->get_item(LuaValue(std::string("key!"))).get<long long>() == 2);
+		key = lua_concat(suffix, std::move(key));
+		assert(table->get_item(key).is_nil());
+		table->set_item(key, 3LL);
+		key = lua_concat(std::move(key), LuaValue("!"));
+		assert(table->get_item(key).is_nil());
+		assert(table->get_item(LuaValue("key")).get<long long>() == 1);
+		assert(table->get_item(LuaValue("!key!")).get<long long>() == 3);
 	}
 	assert_full_collection(baseline);
 
@@ -174,6 +212,50 @@ int main() {
 		}
 	}
 	assert_full_collection(baseline);
+
+	// The metatable owns the only lookup cache. Replace the sole owner
+	// of a cached target and reuse the same lookup site across receivers.
+	{
+		LuaValue first = LuaObject::create();
+		LuaValue second = LuaObject::create();
+		LuaValue meta = LuaObject::create();
+		auto* mt = meta.get<LuaObject*>();
+		first.get<LuaObject*>()->set_metatable(mt);
+		second.get<LuaObject*>()->set_metatable(mt);
+		LuaMemberCache cache("weight");
+		assert(cache.get(first).is_nil() && cache.get(second).is_nil());
+		assert(mt->metamethod_cache && !first.get<LuaObject*>()->metamethod_cache);
+		assert(!second.get<LuaObject*>()->metamethod_cache);
+		mt->set("__index", LuaValue(LuaObject::create({{"weight", 1LL}})));
+		assert(cache.get(first).get<long long>() == 1);
+		assert(cache.get(second).get<long long>() == 1);
+		mt->set("__index", LuaValue(LuaObject::create({{"weight", 2LL}})));
+		(void)luax_gc_collect();
+		assert(luax_gc_live_count() == baseline + 4);
+		assert(cache.get(second).get<long long>() == 2);
+		first.get<LuaObject*>()->set("weight", LuaValue(3LL));
+		assert(cache.get(first).get<long long>() == 3);
+		assert(cache.get(second).get<long long>() == 2);
+		mt->set("__index", LuaValue());
+		assert(cache.get(second).is_nil());
+	}
+	assert_full_collection(baseline);
+
+	// Remove both buffered and unbuffered entries between bounded steps.
+	{
+		std::vector<LuaValue> tables(30);
+		for (auto& table : tables) table = LuaObject::create();
+		for (size_t i = 0; i < tables.size(); i += 2) {
+			tables[i].get<LuaObject*>()->set("self", tables[i]);
+			const LuaValue temporary = tables[i];
+		}
+		for (size_t i = 0; i < tables.size(); i += 3) tables[i] = LuaValue();
+		for (int i = 0; i < 10; ++i) (void)luax_gc_step(3);
+		assert(luax_gc_live_count() == baseline + 20);
+		tables.clear();
+		for (int i = 0; i < 10; ++i) (void)luax_gc_step(3);
+		assert(luax_gc_live_count() == baseline);
+	}
 
 	// Self-referential table.
 	{

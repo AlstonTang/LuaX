@@ -35,15 +35,11 @@ void LuaRefCounted::release_slow(std::uint32_t remaining) const {
 }
 
 struct LuaGCState {
-	struct Entry {
-		LuaRefCounted* object;
-		std::uint32_t candidate_index{LuaRefCounted::GC_UNREGISTERED};
-	};
-
 	std::mutex mutex;
-	// Each object stores its index so removal can swap in the last entry.
-	std::vector<Entry> objects;
-	std::vector<LuaRefCounted*> candidates;
+	// Buffered objects occupy the prefix of the registry. Moving the
+	// boundary needs one swap and no separate candidate allocation.
+	std::vector<LuaRefCounted*> objects;
+	std::size_t candidate_count{0};
 	std::size_t allocated_bytes{0};
 	bool running{true};
 	bool collecting{false};
@@ -52,32 +48,29 @@ struct LuaGCState {
 		return object->gc_registry_index_;
 	}
 
-	void buffer(LuaRefCounted* object) {
+	void move_to(LuaRefCounted* object, std::size_t index) noexcept {
+		const auto old = object->gc_registry_index_;
+		if (old == index) return;
+		auto* displaced = objects[index];
+		objects[old] = displaced;
+		displaced->gc_registry_index_ = old;
+		objects[index] = object;
+		object->gc_registry_index_ = static_cast<std::uint32_t>(index);
+	}
+
+	void buffer(LuaRefCounted* object) noexcept {
 		if (object->gc_is_buffered()) return;
-		const auto index = candidates.size();
-		candidates.push_back(object);
-		objects[object->gc_registry_index_].candidate_index = static_cast<std::uint32_t>(index);
+		move_to(object, candidate_count++);
 		object->gc_set_buffered(true);
 	}
 
 	void unbuffer(LuaRefCounted* object) noexcept {
-		auto& entry = objects[object->gc_registry_index_];
-		const auto index = entry.candidate_index;
-		if (index == LuaRefCounted::GC_UNREGISTERED) return;
-		auto* last = candidates.back();
-		candidates[index] = last;
-		objects[last->gc_registry_index_].candidate_index = index;
-		candidates.pop_back();
-		entry.candidate_index = LuaRefCounted::GC_UNREGISTERED;
+		move_to(object, --candidate_count);
 		object->gc_set_buffered(false);
 	}
 
 	void clear_candidates() noexcept {
-		for (auto* object : candidates) {
-			objects[object->gc_registry_index_].candidate_index = LuaRefCounted::GC_UNREGISTERED;
-			object->gc_set_buffered(false);
-		}
-		candidates.clear();
+		while (candidate_count) objects[--candidate_count]->gc_set_buffered(false);
 	}
 };
 
@@ -89,69 +82,59 @@ LuaGCState& gc_state() {
 }
 
 template <typename Lookup>
-std::size_t collect_nodes(const std::vector<LuaRefCounted*>& nodes, Lookup index_of) {
+std::size_t collect_nodes(std::vector<LuaRefCounted*>& nodes, Lookup index_of) {
 	if (nodes.empty()) return 0;
 
-	struct NodeInfo {
-		std::size_t edge_end{0};
-		int incoming{0};
-		bool reachable{false};
-	};
-	std::vector<NodeInfo> info(nodes.size());
-	std::vector<std::size_t> edges;
-	edges.reserve(nodes.size());
+	// Count internal references without materializing the graph. Only
+	// reachable nodes need a second trace, and never more than one.
+	constexpr int reachable = -1;
 	struct TraceContext {
 		const Lookup& index_of;
-		std::vector<std::size_t>& edges;
-		std::vector<NodeInfo>& info;
-	} context{index_of, edges, info};
-	for (std::size_t source = 0; source < nodes.size(); ++source) {
-		nodes[source]->gc_trace([](LuaRefCounted* target, void* opaque) {
+		std::vector<int> incoming;
+		std::vector<LuaRefCounted*> work;
+
+		void mark(std::size_t index, LuaRefCounted* object) {
+			if (index >= incoming.size() || incoming[index] == reachable) return;
+			incoming[index] = reachable;
+			work.push_back(object);
+		}
+	} context{index_of, std::vector<int>(nodes.size()), {}};
+	for (auto* object : nodes) {
+		object->gc_trace([](LuaRefCounted* target, void* opaque) {
 			if (!target) return;
-			auto& context = *static_cast<TraceContext*>(opaque);
-			const auto index = context.index_of(target);
-			if (index >= context.info.size()) return;
-			context.edges.push_back(index);
-			++context.info[index].incoming;
+			auto& ctx = *static_cast<TraceContext*>(opaque);
+			const auto index = ctx.index_of(target);
+			if (index < ctx.incoming.size()) ++ctx.incoming[index];
 		}, &context);
-		info[source].edge_end = edges.size();
 	}
 
-	std::vector<std::size_t> work;
 	for (std::size_t index = 0; index < nodes.size(); ++index) {
 		const int references = nodes[index]->get_ref_count();
-		// A zero-count registered object is owned through a raw construction or
-		// embedding pointer. It is not a candidate until it has participated in
-		// retained container edges and later received a nonzero decrement.
-		if (references == 0 || references > info[index].incoming) {
-			info[index].reachable = true;
-			work.push_back(index);
-		}
+		// Raw construction and embedding pointers can have zero references.
+		if (references == 0 || references > context.incoming[index])
+			context.mark(index, nodes[index]);
 	}
-	while (!work.empty()) {
-		const auto source = work.back();
-		work.pop_back();
-		const auto begin = source == 0 ? 0 : info[source - 1].edge_end;
-		for (auto edge = begin; edge < info[source].edge_end; ++edge) {
-			const auto target = edges[edge];
-			if (info[target].reachable) continue;
-			info[target].reachable = true;
-			work.push_back(target);
-		}
+	while (!context.work.empty()) {
+		auto* source = context.work.back();
+		context.work.pop_back();
+		source->gc_trace([](LuaRefCounted* target, void* opaque) {
+			if (!target) return;
+			auto& ctx = *static_cast<TraceContext*>(opaque);
+			ctx.mark(ctx.index_of(target), target);
+		}, &context);
 	}
 
-	std::vector<LuaRefCounted*> white;
-	for (std::size_t index = 0; index < nodes.size(); ++index) {
-		if (!info[index].reachable) white.push_back(nodes[index]);
+	// Index lookups are finished. Compact the snapshot in place and
+	// protect every unreachable object before breaking any of its edges.
+	std::size_t white = 0;
+	for (std::size_t i = 0; i < nodes.size(); ++i) {
+		if (context.incoming[i] == reachable) continue;
+		nodes[i]->retain();
+		nodes[white++] = nodes[i];
 	}
-	if (white.empty()) return 0;
-
-	// Collector holds prevent an early edge clear from deleting another white
-	// object before every member of the trial-deletion set has been detached.
-	for (auto* object : white) object->retain();
-	for (auto* object : white) object->gc_clear();
-	for (auto* object : white) object->release();
-	return white.size();
+	for (std::size_t i = 0; i < white; ++i) nodes[i]->gc_clear();
+	for (std::size_t i = 0; i < white; ++i) nodes[i]->release();
+	return white;
 }
 
 } // namespace
@@ -163,7 +146,7 @@ void luax_gc_register(LuaRefCounted* object) {
 	if (object->gc_is_registered()) return;
 	const auto index = state.objects.size();
 	if (index >= LuaRefCounted::GC_UNREGISTERED) throw std::length_error("LuaX object registry is full");
-	state.objects.push_back({object});
+	state.objects.push_back(object);
 	object->gc_registry_index_ = static_cast<std::uint32_t>(index);
 	object->gc_set_buffered(false);
 }
@@ -176,7 +159,7 @@ void luax_gc_unregister(LuaRefCounted* object) noexcept {
 		if (object->gc_is_buffered()) state.unbuffer(object);
 		const auto last = state.objects.back();
 		state.objects[object->gc_registry_index_] = last;
-		last.object->gc_registry_index_ = object->gc_registry_index_;
+		last->gc_registry_index_ = object->gc_registry_index_;
 		state.objects.pop_back();
 		object->gc_registry_index_ = LuaRefCounted::GC_UNREGISTERED;
 		object->gc_set_buffered(true);
@@ -195,8 +178,7 @@ void luax_gc_buffer(LuaRefCounted* object) noexcept {
 			state.buffer(object);
 		}
 	} catch (...) {
-		// Candidate buffering is opportunistic; immediate reference-counted
-		// reclamation remains correct if allocation of the buffer fails.
+		// A lock failure must not propagate through release().
 	}
 }
 
@@ -231,8 +213,7 @@ std::size_t luax_gc_collect() {
 	{
 		std::lock_guard<std::mutex> lock(state.mutex);
 		if (state.collecting) return 0;
-		nodes.reserve(state.objects.size());
-		for (const auto& entry : state.objects) nodes.push_back(entry.object);
+		nodes = state.objects;
 		state.collecting = true;
 		state.clear_candidates();
 	}
@@ -263,9 +244,9 @@ std::size_t luax_gc_step(std::size_t budget) {
 	std::vector<LuaRefCounted*> nodes;
 	{
 		std::lock_guard<std::mutex> lock(state.mutex);
-		if (!state.running || state.collecting || state.candidates.empty()) return 0;
-		const auto count = std::min(budget, state.candidates.size());
-		nodes.assign(state.candidates.begin(), state.candidates.begin() + count);
+		if (!state.running || state.collecting || state.candidate_count == 0) return 0;
+		const auto count = std::min(budget, state.candidate_count);
+		nodes.assign(state.objects.begin(), state.objects.begin() + count);
 		state.collecting = true;
 		for (auto* seed : nodes) state.unbuffer(seed);
 	}
@@ -363,7 +344,6 @@ LuaObject::LuaObject(InlineArray array)
 
 void LuaObject::note_structural_mutation() {
 	layout_version = 0;
-	++semantic_version;
 }
 
 uint64_t LuaObject::cache_layout_version() noexcept {
@@ -380,7 +360,7 @@ void LuaObject::gc_trace(LuaGCVisitor visitor, void* context) const {
 		luax_gc_visit_value(property.first, visitor, context);
 		luax_gc_visit_value(property.second, visitor, context);
 	}
-	if (properties) {
+	if (auto* properties = small_props.map()) {
 		for (const auto& property : *properties) {
 			luax_gc_visit_value(property.first, visitor, context);
 			luax_gc_visit_value(property.second, visitor, context);
@@ -389,20 +369,12 @@ void LuaObject::gc_trace(LuaGCVisitor visitor, void* context) const {
 	for (const auto& value : array_part) {
 		luax_gc_visit_value(value, visitor, context);
 	}
-	if (metamethod_cache) {
-		for (std::size_t index = 0;
-			index < static_cast<std::size_t>(Metamethod::Count); ++index) {
-			if (metamethod_cache->valid_mask & (uint32_t{1} << index)) {
-				luax_gc_visit_value(metamethod_cache->values[index], visitor, context);
-			}
-		}
-	}
 	if (metatable) visitor(metatable, context);
 }
 
 void LuaObject::gc_clear() {
+	note_structural_mutation();
 	small_props.clear();
-	if (properties) properties->clear();
 	array_part.clear();
 	metamethod_cache.reset();
 	auto* previous = metatable;
@@ -604,7 +576,7 @@ void LuaTableArray::reserve(size_t count) {
 	if (count <= capacity()) return;
 	using Allocator = PoolAllocator<LuaValue>;
 	Allocator allocator;
-	if (count > std::allocator_traits<Allocator>::max_size(allocator)) {
+	if (count >= INLINE_STORAGE || count > std::allocator_traits<Allocator>::max_size(allocator)) {
 		throw std::length_error("table array is too large");
 	}
 	auto* storage = allocator.allocate(count);
@@ -618,7 +590,7 @@ void LuaTableArray::reserve(size_t count) {
 void LuaTableArray::grow(size_t count) {
 	// The smallest pool bucket already pays for four values.
 	constexpr size_t minimum = LuaObjectPool::BUCKET_SIZES[0] / sizeof(LuaValue);
-	if (count > capacity()) reserve(std::max({count, size_ * 2, minimum}));
+	if (count > capacity()) reserve(std::max({count, std::min<size_t>(size() * 2, INLINE_STORAGE - 1), minimum}));
 }
 
 void LuaTableArray::initialize(std::initializer_list<LuaValue> values) {
@@ -689,8 +661,10 @@ LuaObject* LuaObject::create() {
 
 LuaObject* LuaObject::create_array(size_t capacity) {
 	if (capacity <= 2) return create();
-	constexpr InlineArray inline_array{8};
-	if (capacity <= inline_array.capacity) return new (inline_array) LuaObject(inline_array);
+	if (capacity <= 8) {
+		const InlineArray array{capacity <= 6 ? 6u : 8u};
+		return new (array) LuaObject(array);
+	}
 	std::unique_ptr<LuaObject> table(new LuaObject());
 	table->array_part.reserve(capacity);
 	return table.release();
@@ -706,8 +680,8 @@ LuaObject* LuaObject::create(
 		const auto& p = *props.begin();
 		obj->small_props.push_back({intern_key(p.first), p.second});
 	} else if (props.size() > SMALL_TABLE_THRESHOLD) {
-		obj->properties = std::make_unique<PropMap>();
-		for (const auto& p : props) (*obj->properties)[intern_key(p.first)] = p.second;
+		auto& properties = obj->small_props.promote();
+		for (const auto& p : props) properties[intern_key(p.first)] = p.second;
 	} else if (props.size() != 0) {
 		obj->small_props.reserve(props.size());
 		for (const auto& p : props) obj->small_props.push_back({intern_key(p.first), p.second});
@@ -731,7 +705,6 @@ void LuaObject::set_metatable(LuaObject* mt) {
 	LuaObject* previous = metatable;
 	metatable = mt;
 	note_structural_mutation();
-	invalidate_metamethods();
 	if (previous) previous->release();
 }
 
@@ -740,27 +713,28 @@ const LuaValue& LuaObject::get_metamethod(Metamethod method) {
 		"__index", "__newindex", "__call", "__len", "__add", "__sub", "__mul", "__div",
 		"__idiv", "__mod", "__pow", "__unm", "__eq", "__lt", "__le", "__concat"
 	};
-	if (!metatable) {
-		static const LuaValue nil;
-		return nil;
-	}
-	if (!metamethod_cache) metamethod_cache = std::make_unique<MetamethodCacheEntry>();
-	auto& cache = *metamethod_cache;
-	if (cache.source != metatable || cache.version != metatable->semantic_version) [[unlikely]] {
-		cache.source = metatable;
-		cache.version = metatable->semantic_version;
-		cache.valid_mask = 0;
+	static const LuaValue nil;
+	if (!metatable) return nil;
+	auto& storage = metatable->metamethod_cache;
+	if (!storage) storage = std::make_unique<MetamethodCacheEntry>();
+	auto& cache = *storage;
+	// Structural edits can relocate slots. Metatable writes also
+	// invalidate inherited field lookups through the same version.
+	if (!cache.layout_version || cache.layout_version != metatable->layout_version) [[unlikely]] {
+		cache.slots.fill(nullptr);
+		cache.layout_version = metatable->cache_layout_version();
 	}
 	const auto index = static_cast<size_t>(method);
-	const auto bit = uint32_t{1} << index;
-	if ((cache.valid_mask & bit) == 0) {
-		cache.values[index] = metatable->get_prop(names[index]);
-		cache.valid_mask |= bit;
+	auto& slot = cache.slots[index];
+	if (!slot) {
+		slot = metatable->find_prop(names[index]);
+		if (!slot) slot = &nil;
 	}
-	return cache.values[index];
+	return *slot;
 }
 
 void LuaObject::invalidate_metamethods() {
+	layout_version = 0;
 	metamethod_cache.reset();
 }
 
@@ -774,7 +748,7 @@ const LuaValue* LuaMemberCache::cache_own_slot(LuaObject* base, LuaValue* slot) 
 }
 
 LuaValue* LuaMemberCache::find_own(LuaObject* base) {
-	if (base->properties) return base->find_prop(key);
+	if (base->small_props.map()) return base->find_prop(key);
 	auto& fields = base->small_props;
 	auto& field_offset = owner_version_or_offset;
 	const auto count = fields.size();
@@ -799,18 +773,25 @@ LuaValue LuaMemberCache::get_slow(LuaObject* base) {
 	// Validate the slot before invoking it and retain the handler during the call.
 	if (base && base == object && value && !value_owner &&
 		base->layout_version == object_version && base->metatable == metatable &&
-		metatable->semantic_version == metatable_version) {
+		metatable->layout_version == metatable_version) {
 		const LuaValue handler = *value;
 		return lua_call2(handler, LuaValue(base), key);
+	}
+	if (!base) return LuaValue();
+	LuaValue* own = find_own(base);
+	if (const auto* slot = cache_own_slot(base, own)) return *slot;
+	if (own || !base->metatable) return LuaValue();
+
+	// A different receiver can inherit the same slot. Check shadowing
+	// first and validate the metatable before dereferencing its target.
+	if (value_owner && value_owner != object && base->metatable == metatable &&
+		metatable->layout_version == metatable_version &&
+		value_owner->layout_version == owner_version_or_offset) {
+		return *value;
 	}
 	object = nullptr;
 	value = nullptr;
 	value_owner = nullptr;
-	if (!base) return LuaValue();
-
-	LuaValue* own = find_own(base);
-	if (const auto* slot = cache_own_slot(base, own)) return *slot;
-	if (own || !base->metatable) return LuaValue();
 	const LuaValue index = base->get_metamethod(LuaObject::Metamethod::Index);
 	if (index.index() == INDEX_FUNCTION || index.index() == INDEX_CFUNCTION) {
 		if (auto* slot = base->metatable->find_prop("__index")) {
@@ -818,7 +799,7 @@ LuaValue LuaMemberCache::get_slow(LuaObject* base) {
 			value = slot;
 			object_version = base->cache_layout_version();
 			metatable = base->metatable;
-			metatable_version = metatable->semantic_version;
+			metatable_version = metatable->cache_layout_version();
 		}
 		return lua_call2(index, LuaValue(base), key);
 	}
@@ -833,7 +814,7 @@ LuaValue LuaMemberCache::get_slow(LuaObject* base) {
 	owner_version_or_offset = target->cache_layout_version();
 	object_version = base->cache_layout_version();
 	metatable = base->metatable;
-	metatable_version = metatable->semantic_version;
+	metatable_version = metatable->cache_layout_version();
 	return *inherited;
 }
 
@@ -928,7 +909,7 @@ LuaValue LuaObject::get_item_internal(const LuaValue& key, int depth) {
 	// If no metatable exists, we can stop immediately without checking atomics
 	if (!metatable) return LuaValue();
 
-	const auto& index = get_metamethod(Metamethod::Index);
+	const LuaValue index = get_metamethod(Metamethod::Index);
 
 	switch (index.index()) {
 		case INDEX_OBJECT: {
@@ -1152,25 +1133,17 @@ void LuaObject::set_item(const LuaValue& key, const LuaValue& value) {
 
 	// A table without a metatable can write directly to its hash part.
 	if (metatable && !find_prop(key)) {
-		auto [_, next_meta] = get_cached_metamethods();
-		if (next_meta->index() != INDEX_NIL) {
-		switch (next_meta->index()) {
-			case INDEX_OBJECT: {
-				auto* next_obj = next_meta->get<LuaObject*>();
-				next_obj->set_item(key, value);
+		const LuaValue handler = get_metamethod(Metamethod::NewIndex);
+		switch (handler.index()) {
+			case INDEX_OBJECT:
+				handler.get<LuaObject*>()->set_item(key, value);
 				return;
-			}
-			case INDEX_FUNCTION: {
-				lua_call3_discard(*next_meta, LuaValue(this), key, value);
+			case INDEX_FUNCTION:
+			case INDEX_CFUNCTION:
+				lua_call3_discard(handler, LuaValue(this), key, value);
 				return;
-			}
-			case INDEX_CFUNCTION: {
-				lua_call3_discard(*next_meta, LuaValue(this), key, value);
-				return;
-			}
 			default:
 				break;
-		}
 		}
 	}
 
@@ -1203,7 +1176,7 @@ void LuaObject::set_item(long long idx, const LuaValue& value) {
 
 	LuaValue key = idx;
 	bool found = false;
-	if (properties) {
+	if (auto* properties = small_props.map()) {
 		found = properties->find(key) != properties->end();
 	} else {
 		for (auto& p : small_props) {
@@ -1214,7 +1187,7 @@ void LuaObject::set_item(long long idx, const LuaValue& value) {
 	}
 
 	if (!found && metatable) {
-		const LuaValue& ni_meta = get_metamethod(Metamethod::NewIndex);
+		const LuaValue ni_meta = get_metamethod(Metamethod::NewIndex);
 		switch (ni_meta.index()) {
 			case INDEX_OBJECT: {
 				auto* obj = ni_meta.get<LuaObject*>();
@@ -1234,7 +1207,7 @@ void LuaObject::set_item(long long idx, const LuaValue& value) {
 		}
 	}
 
-	if (properties) {
+	if (auto* properties = small_props.map()) {
 		if (value.index() == INDEX_NIL) {
 			if (properties->erase(key)) note_structural_mutation();
 		} else {
@@ -1257,10 +1230,7 @@ void LuaObject::set_item(long long idx, const LuaValue& value) {
 		}
 		if (value.index() != INDEX_NIL) {
 			if (small_props.size() >= SMALL_TABLE_THRESHOLD) {
-				properties = std::make_unique<LuaObject::PropMap>();
-				for (auto& p : small_props) (*properties)[p.first] = p.second;
-				small_props.clear();
-				(*properties)[key] = value;
+				small_props.promote()[key] = value;
 			} else {
 				small_props.push_back({key, value});
 			}
@@ -1280,19 +1250,22 @@ LuaValue LuaObject::get_prop(std::string_view key) {
 }
 
 LuaValue* LuaObject::find_prop(const LuaValue& key) {
-	if (properties) {
-		auto it = properties->find(key);
-		if (it != properties->end()) return &it->second;
-		return nullptr;
-	}
-	
-	size_t key_idx = key.index();
-	if (key_idx == INDEX_STRING) {
-		uint64_t target_raw = key.raw_data();
-		if ((target_raw & 1ULL) == 0) {
-			const std::string* pooled_ptr = intern_string_ptr(key.get<std::string_view>());
-			target_raw = TAG_STRING | (reinterpret_cast<uint64_t>(pooled_ptr) | 1ULL);
+	if (auto* properties = small_props.map()) {
+		// A read-only miss on a large table must not intern a new string.
+		const auto raw = key.raw_data();
+		if ((raw & (TAG_MASK | 1ULL)) == TAG_STRING) {
+			const auto pooled = reinterpret_cast<LuaString*>(raw & PAYLOAD_MASK)->interned_key;
+			if (pooled) {
+				auto it = properties->find(LuaValue::from_raw(pooled));
+				return it == properties->end() ? nullptr : &it->second;
+			}
 		}
+		auto it = properties->find(key);
+		return it == properties->end() ? nullptr : &it->second;
+	}
+
+	if (key.index() == INDEX_STRING) {
+		const auto target_raw = intern_key(key).raw_data();
 		for (auto& p : small_props) {
 			if (p.first.raw_data() == target_raw) return &p.second;
 		}
@@ -1306,7 +1279,7 @@ LuaValue* LuaObject::find_prop(const LuaValue& key) {
 }
 
 LuaValue* LuaObject::find_prop(std::string_view key) {
-	if (properties) {
+	if (auto* properties = small_props.map()) {
 		auto it = properties->find(key);
 		return it != properties->end() ? &it->second : nullptr;
 	}
@@ -1322,20 +1295,12 @@ LuaValue* LuaObject::find_prop(std::string_view key) {
 }
 
 void LuaObject::set_prop(const LuaValue& key, const LuaValue& value) {
-	LuaValue interned_key = key;
-	size_t key_idx = key.index();
-	if (key_idx == INDEX_DOUBLE && std::isnan(key.get<double>())) [[unlikely]]
+	if (key.index() == INDEX_DOUBLE && std::isnan(key.get<double>())) [[unlikely]]
 		throw std::runtime_error("table index is NaN");
-	uint64_t target_raw = key.raw_data();
-	if (key_idx == INDEX_STRING) {
-		if ((target_raw & 1ULL) == 0) {
-			const std::string* pooled_ptr = intern_string_ptr(key.get<std::string_view>());
-			target_raw = TAG_STRING | (reinterpret_cast<uint64_t>(pooled_ptr) | 1ULL);
-		}
-		interned_key = LuaValue::from_raw(target_raw);
-	}
+	const LuaValue interned_key = intern_key(key);
+	const auto target_raw = interned_key.raw_data();
 
-	if (properties) {
+	if (auto* properties = small_props.map()) {
 		if (value.index() == INDEX_NIL) {
 			if (properties->erase(interned_key)) note_structural_mutation();
 		} else {
@@ -1361,12 +1326,7 @@ void LuaObject::set_prop(const LuaValue& key, const LuaValue& value) {
 
 	if (value.index() != INDEX_NIL) {
 		if (small_props.size() >= SMALL_TABLE_THRESHOLD) {
-			properties = std::make_unique<LuaObject::PropMap>(); 
-			for (auto& p : small_props) {
-				properties->emplace(std::move(p.first), std::move(p.second));
-			}
-			small_props.clear();
-			properties->emplace(std::move(interned_key), std::move(value));
+			small_props.promote()[interned_key] = value;
 		} else {
 			small_props.push_back({interned_key, value});
 		}
@@ -1534,14 +1494,14 @@ bool lua_less_than(const LuaValue& a, const LuaValue& b) {
 	// 3. Metamethod __lt
 	if (a.index() == INDEX_OBJECT) {
 		auto t = a.get<LuaObject*>();
-		const LuaValue& lt = t->get_metamethod(LuaObject::Metamethod::Lt);
+		const LuaValue lt = t->get_metamethod(LuaObject::Metamethod::Lt);
 		if (lt.index() != INDEX_NIL) {
 			return is_lua_truthy(lua_call2(lt, a, b));
 		}
 	}
 	if (b.index() == INDEX_OBJECT) {
 		auto t = b.get<LuaObject*>();
-		const LuaValue& lt = t->get_metamethod(LuaObject::Metamethod::Lt);
+		const LuaValue lt = t->get_metamethod(LuaObject::Metamethod::Lt);
 		if (lt.index() != INDEX_NIL) {
 			return is_lua_truthy(lua_call2(lt, a, b));
 		}
@@ -1582,14 +1542,14 @@ bool lua_less_equals(const LuaValue& a, const LuaValue& b) {
 	if (a.index() == INDEX_OBJECT || b.index() == INDEX_OBJECT) {
 		if (a.index() == INDEX_OBJECT) {
 			auto t = a.get<LuaObject*>();
-			const LuaValue& le = t->get_metamethod(LuaObject::Metamethod::Le);
+			const LuaValue le = t->get_metamethod(LuaObject::Metamethod::Le);
 			if (le.index() != INDEX_NIL) {
 				return is_lua_truthy(lua_call2(le, a, b));
 			}
 		}
 		if (b.index() == INDEX_OBJECT) {
 			auto t = b.get<LuaObject*>();
-			const LuaValue& le = t->get_metamethod(LuaObject::Metamethod::Le);
+			const LuaValue le = t->get_metamethod(LuaObject::Metamethod::Le);
 			if (le.index() != INDEX_NIL) {
 				return is_lua_truthy(lua_call2(le, a, b));
 			}
@@ -1611,14 +1571,14 @@ LuaValue lua_concat(const LuaValue& a, const LuaValue& b) {
 	const auto right_type = b.index();
 	if (left_type == INDEX_OBJECT) {
 		auto* obj_a = a.get<LuaObject*>();
-		const LuaValue& concat = obj_a->get_metamethod(LuaObject::Metamethod::Concat);
+		const LuaValue concat = obj_a->get_metamethod(LuaObject::Metamethod::Concat);
 		if (concat.index() != INDEX_NIL) {
 			return lua_call2(concat, a, b);
 		}
 	}
 	if (right_type == INDEX_OBJECT) {
 		auto* obj_b = b.get<LuaObject*>();
-		const LuaValue& concat = obj_b->get_metamethod(LuaObject::Metamethod::Concat);
+		const LuaValue concat = obj_b->get_metamethod(LuaObject::Metamethod::Concat);
 		if (concat.index() != INDEX_NIL) {
 			return lua_call2(concat, a, b);
 		}
@@ -1642,7 +1602,7 @@ LuaValue lua_concat(LuaValue&& a, const LuaValue& b) {
 	if (a.index() == INDEX_STRING && (a.raw_data() & 1ULL) == 0) {
 		auto* ls = reinterpret_cast<LuaString*>(a.raw_data() & PAYLOAD_MASK);
 		if (ls && ls->get_ref_count() == 1) {
-			append_to_string(b, ls->str);
+			append_to_string(b, ls->writable());
 			return std::move(a);
 		}
 	}
@@ -1655,7 +1615,7 @@ LuaValue lua_concat(const LuaValue& a, LuaValue&& b) {
 		if (ls && ls->get_ref_count() == 1) {
 			std::string prefix;
 			append_to_string(a, prefix);
-			ls->str.insert(0, prefix);
+			ls->writable().insert(0, prefix);
 			return std::move(b);
 		}
 	}
@@ -1666,7 +1626,7 @@ LuaValue lua_concat(LuaValue&& a, LuaValue&& b) {
 	if (a.index() == INDEX_STRING && (a.raw_data() & 1ULL) == 0) {
 		auto* ls = reinterpret_cast<LuaString*>(a.raw_data() & PAYLOAD_MASK);
 		if (ls && ls->get_ref_count() == 1) {
-			append_to_string(b, ls->str);
+			append_to_string(b, ls->writable());
 			return std::move(a);
 		}
 	}
@@ -1847,31 +1807,29 @@ void lua_next(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 				return;
 			}
 		}
-		if (!table->properties && table->small_props.size() == 0) {
+		if (!table->small_props.map() && table->small_props.size() == 0) {
 			out.clear();
 			return;
 		}
 	}
 
-	// 2. Hash Part - Upgrade to full map if using next() for simplicity of traversal
-	if (!table->properties) {
-		table->properties = std::make_unique<LuaObject::PropMap>();
-		for (auto& p : table->small_props) (*table->properties)[p.first] = p.second;
-		table->small_props.clear();
+	auto* properties = table->small_props.map();
+	if (!properties) {
+		properties = &table->small_props.promote();
 		table->note_structural_mutation();
 	}
 
-	auto it = table->properties->begin();
+	auto it = properties->begin();
 	if (!start_hash) {
-		it = table->properties->find(key);
-		if (it != table->properties->end()) ++it;
+		it = properties->find(key);
+		if (it != properties->end()) ++it;
 		else if (key.index() == INDEX_INTEGER && key.get<long long>() > 0) {
 			// Clearing the last array entry can shrink the array during iteration.
-			it = table->properties->begin();
+			it = properties->begin();
 		} else throw std::runtime_error("invalid key to 'next'");
 	}
 
-	if (it != table->properties->end()) {
+	if (it != properties->end()) {
 		out.assign_inline({it->first, it->second});
 	} else {
 		out.clear();

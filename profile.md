@@ -5,7 +5,7 @@ LuaX recorded lower median self-transpilation times than Lua 5.4.6 for
 both raw and formatted C++. Raw mode skips the formatter, so its narrow
 lead shows that the speedup extends beyond formatting.
 
-The profiles below follow the work from the earliest timings through M1.
+The profiles below follow the work from the earliest timings through M2 development.
 Each comparison uses the source tree at the time of measurement.
 
 - [December 27 profile](#self-transpilation-profile-2026-12-27) shows the
@@ -16,6 +16,8 @@ Each comparison uses the source tree at the time of measurement.
   brought raw self-transpilation to parity.
 - [Generic iteration and nested helpers](#generic-iteration-and-nested-helpers-2026-12-28)
   covers the M1 results, including memory use and remaining bottlenecks.
+- [Smaller tables and faster lookups](#smaller-tables-and-faster-lookups-2026-12-29)
+  compares M2 development builds with M1 and Lua 5.4.6.
 
 Measurements used an AMD Ryzen 9 8940HX laptop running Ubuntu 24.04 LTS
 in performance mode. Thermal throttling and system load can affect small
@@ -906,3 +908,145 @@ a 25-run repeat. Metatables took 2.57% longer on the repeat. The other
 four groups changed by less than 0.2% each. The separate seven-run
 regression gate passed, and the 11 standard and modernization groups
 ran 1.13× to 7.23× as fast as Lua 5.4 with matching checksums.
+
+### Smaller tables and faster lookups (2026-12-29)
+
+M2 aims to reduce both execution time and peak memory across compiled Lua
+programs. M1 (`ac2df14`) provides the baseline. All changes in this round
+are in the C++ runtime or the C++ emitted for ordinary Lua constructs.
+
+#### Where the memory went
+
+The largest single saving in early raw self-transpilation trials came
+from sharing metamethod lookups. The old runtime allocated a 152-byte
+cache on each instance that looked up a metamethod. A diagnostic run
+counted 37,853 allocations of that size. Sharing one lazy cache per
+metatable reduced median peak RSS from 38.1 to 32.5 MiB. Keeping cycle
+candidates at the front of the object registry brought it to 31.1 MiB.
+
+Three further changes reduced storage and the cost of collection.
+
+- On x86-64 the table header shrank from 112 to 80 bytes. A table uses
+  the same space for one field, a short field list, or a pointer to a
+  hash map. Dense array size and capacity use 32-bit counters. One bit
+  marks inline storage, limiting the dense part to 2³¹ − 1 elements.
+- The allocator finds each block's owner from its aligned 64 KiB page.
+  This removes a 16-byte header from each slab allocation. A table with
+  two inline array slots now fits in a 96-byte block.
+- The cycle collector counts incoming references, then revisits reachable
+  nodes to mark their children. It avoids copying all the edges and reuses
+  the snapshot to hold unreachable objects. The extra traversal trades
+  CPU work on live graphs for lower temporary memory use.
+
+#### Generated code and lookups
+
+Integer loops with a floating upper or lower limit now round that limit
+once in the direction required by Lua. The control variable stays integral
+when both the start and step are known integers. This matters for loops
+that use the counter to compute a table index.
+
+A nested read such as `rows[key][1]` can borrow a present row while
+reading an array slot. The runtime takes ownership before a fallback
+can invoke Lua and remove that row. For `rows[i].field` it checks that
+the cached position still contains the correct key in the new row.
+Dynamically built strings remember
+their interned identity once used as keys. In-place concatenation clears
+that identity. A nonrecursive local iterator also avoids allocating a
+recursive closure cell, and a plain table length goes directly to an
+integer.
+
+Direct calls with simple numeric returns can feed arithmetic without
+boxing intermediate results. For multiple returns, generated code saves
+the numeric tuple and keeps ordinary Lua locals available for closures
+and dynamic uses. Reassigned locals always read the updated binding.
+
+#### Self-transpilation
+
+M1, M2 and Lua 5.4.6 each translated the same checkout in fresh directories.
+The figures are medians of 15 alternating runs after one warm-up, from
+process startup through exit, including writes and excluding C++ compilation.
+M2 and Lua 5.4 produced identical files within each mode. M1 ran its own
+older generator, so its emitted C++ can differ.
+
+| Mode | M1 wall | M2 wall | Lua wall | M1 peak RSS | M2 peak RSS | Lua peak RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| Raw | 147.96 ms | 130.21 ms | 152.19 ms | 38.5 MiB | 25.5 MiB | 25.4 MiB |
+| Formatted | 158.70 ms | 145.70 ms | 179.10 ms | 40.6 MiB | 26.9 MiB | 27.1 MiB |
+
+M2 reduced peak RSS by about a third in each mode. The remaining
+differences from Lua 5.4 are too small to claim a consistent memory lead.
+
+A separate 13-run stage profile with two warm-ups put M2 ahead in all
+13 pairs in each mode. Raw wall medians were 128.93 ms for M2 and
+152.50 ms for Lua 5.4. The raw CPU medians for tokenization were 8.55
+and 25.47 ms, respectively. Parsing remained slower in M2 (24.00 versus
+22.69 ms), and C++ generation was close (80.71 versus 80.08 ms).
+
+#### Table memory and lifetime
+
+These are medians of 11 alternating runs after one warm-up, with
+120,000 tables live at once. The first three rows measure CPU time from
+construction through explicit full collection. The last measures
+construction and four passes reading an inherited field. GNU time
+reports peak RSS for the entire process. All checksums matched.
+
+| Workload | M1 CPU | M2 CPU | Lua CPU | M1 peak RSS | M2 peak RSS | Lua peak RSS |
+|---|---:|---:|---:|---:|---:|---:|
+| Two-element literals | 15.67 ms | 11.64 ms | 13.65 ms | 25.4 MiB | 17.0 MiB | 17.0 MiB |
+| Grown from empty | 17.58 ms | 13.38 ms | 20.24 ms | 25.3 MiB | 16.9 MiB | 16.8 MiB |
+| Self-references | 24.06 ms | 16.32 ms | 21.10 ms | 28.8 MiB | 17.0 MiB | 20.5 MiB |
+| Shared metatable | 34.21 ms | 13.73 ms | 17.18 ms | 42.0 MiB | 17.2 MiB | 15.0 MiB |
+
+The [shared metatable workload](benchmarks/README.md#shared-metatables)
+showed the largest reduction from M1, about 59% in peak RSS. Lua 5.4
+still used about 2.2 MiB less than M2 there.
+
+#### Other compiled workloads
+
+The table gives median CPU milliseconds over 11 alternating runs after
+one warm-up. Each program used the headers and library from its own build.
+All three engines produced matching checksums. The final column divides
+Lua 5.4 time by M2 time.
+
+| Workload | Iterations | M1 | M2 | Lua 5.4 | Speedup |
+|---|---:|---:|---:|---:|---:|
+| `pairs` | 50,000 | 32.25 | 34.21 | 34.84 | 1.02× |
+| `custom` | 30,000 | 44.28 | 24.87 | 30.01 | 1.21× |
+| `helper` | 60,000 | 68.42 | 35.55 | 63.72 | 1.79× |
+| `capture` | 350,000 | 5.78 | 5.11 | 37.15 | 7.27× |
+| `counter` | 3,000,000 | 8.62 | 9.42 | 20.96 | 2.22× |
+| `scatter` | 3,000,000 | 70.89 | 31.38 | 43.64 | 1.39× |
+| `defaults` | 3,000,000 | 27.96 | 19.80 | 109.92 | 5.55× |
+| `nested` | 20,000 | 10.77 | 11.50 | 17.50 | 1.52× |
+| `fields` | 2,500 | 20.21 | 12.89 | 19.33 | 1.50× |
+| `tags` | 2,500 | 8.11 | 8.15 | 24.58 | 3.02× |
+| `array` | 2,500 | 3.58 | 3.73 | 14.95 | 4.01× |
+| `type` | 1,500,000 | 35.66 | 20.29 | 37.10 | 1.83× |
+| `tree` | 25,000 | 10.22 | 10.07 | 20.71 | 2.06× |
+| `walk` | 70,000 | 5.56 | 5.52 | 11.23 | 2.04× |
+
+The narrowest lead was `pairs`. A 21-run repeat measured 33.71 ms for
+M2, 34.60 ms for Lua and 31.87 ms for M1.
+
+#### Runtime suite and remaining gaps
+
+The seven-run [runtime benchmark](benchmarks/README.md#runtime-benchmarks)
+passed its historical regression check. The 11 groups had matching
+checksums and speedups of 1.07× to 5.34× over Lua 5.4. Together with
+the 18 focused cases above, M2 had lower median execution time than
+Lua 5.4 in all 29 measured cases on this machine. The close results
+may change with host load or hardware.
+
+A separate comparison with M1 used 11 alternating runs at one million
+iterations and seed 101. The geometric mean of M2/M1 times for calls,
+tables, methods, metatables and mixed work was 1.0483. Mixed work took
+7.5% less time, but calls went from 8.59 to 11.92 ms. In the modernization
+fixtures closures went from 6.60 to 9.59 ms and multiple returns from
+15.74 to 17.29 ms. The integer loop change exposes more mixed integer
+and floating-point arithmetic at boxed call boundaries. These cases
+remain targets for optimization.
+
+The 200,000-iteration allocation workload creates short-lived tables and
+closures. In 11 alternating runs its median process peak was 4.50 MiB
+for M1, 4.52 MiB for M2 and 2.32 MiB for Lua 5.4. The large savings for
+many simultaneously live tables do not carry over to this workload.

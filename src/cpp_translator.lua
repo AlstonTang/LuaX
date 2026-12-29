@@ -556,9 +556,12 @@ end)
 -- Identifier Handler
 --------------------------------------------------------------------------------
 
-register_handler("identifier", function(ctx, node, depth)
+register_handler("identifier", function(ctx, node, depth, opts)
 	local decl_info = ctx:is_declared(node[3])
 	if decl_info then
+		if opts.numeric_operand and decl_info.numeric_result then
+			return decl_info.numeric_result.code, decl_info.numeric_result.tp
+		end
 		local cpp_name = decl_info.cpp_name or sanitize_cpp_identifier(node[3])
 		if decl_info.is_ptr then
 			return decl_info.ptr_name .. "->get()", ctx:get_variable_cpp_type(node[3])
@@ -840,9 +843,10 @@ register_handler("binary_expression", function(ctx, node, depth)
 		return "lua_concat(" .. table.concat(translated_parts, ", ") .. ")", "LuaValue"
 	end
 
-	local left, left_type = translate_typed_node(ctx, node[5][1], depth + 1)
-	local right, right_type = translate_typed_node(ctx, node[5][2], depth + 1)
-	
+	local operand = integer_ops[operator] and { numeric_operand = true } or nil
+	local left, left_type = translate_typed_node(ctx, node[5][1], depth + 1, operand)
+	local right, right_type = translate_typed_node(ctx, node[5][2], depth + 1, operand)
+
 	local math_type = "LuaValue"
 	if (left_type == "long long" or left_type == "double") and 
 	   (right_type == "long long" or right_type == "double") then
@@ -948,7 +952,7 @@ register_handler("unary_expression", function(ctx, node, depth)
 		if op_type == "bool" then return "(!" .. translated_operand .. ")", "bool" end
 		return "(!is_lua_truthy(" .. translated_operand .. "))", "bool"
 	elseif operator == "#" then
-		return "get_long_long(lua_get_length(" .. translated_operand .. "))", "long long"
+		return "lua_get_length_int(" .. translated_operand .. ")", "long long"
 	elseif operator == "~" then
 		if op_type == "long long" then return "(~" .. translated_operand .. ")", "long long" end
 		return "(~" .. translated_operand .. ")", "LuaValue"
@@ -970,6 +974,15 @@ register_handler("member_expression", function(ctx, node, depth)
 		end
 	end
 	
+	if not ctx.async_mode and base_node[1] == "table_index_expression" and
+		native_integer_index(ctx, base_node[5][2]) then
+		local rows = translate_node(ctx, base_node[5][1], depth + 2)
+		local row = translate_node(ctx, base_node[5][2], depth + 2)
+		local outer = ctx:get_dynamic_access_cache()
+		local field = ctx:get_member_access_cache(member_node[3])
+		return outer .. ".get_row_field(" .. rows .. ", " .. row .. ", " .. field .. ")", "LuaValue"
+	end
+
 	local base_code, base_type = translate_typed_node(ctx, base_node, depth + 1)
 	local member_name = member_node[3]
 	if ctx.async_mode and node:meta().resumable_access then
@@ -1014,14 +1027,18 @@ register_handler("table_index_expression", function(ctx, node, depth, opts)
 	-- A literal second subscript is independent of any __index effects
 	-- during the first read. Keep the owning path for resumable lookups.
 	if not ctx.async_mode and not opts.condition and not opts.compare_string and
-		index_node[1] == "integer" and base_node[1] == "table_index_expression" and
-		native_integer_index(ctx, base_node[5][2]) then
-		local rows = translate_node(ctx, base_node[5][1], depth + 2)
-		local row = translate_node(ctx, base_node[5][2], depth + 2)
-		local outer = ctx:get_dynamic_access_cache()
-		local inner = ctx:get_dynamic_access_cache()
-		return outer .. ".get_nested_integer(" .. rows .. ", " .. row .. ", " .. inner ..
-			", " .. cpp_integer_literal(index_node[2]) .. ")"
+		index_node[1] == "integer" and base_node[1] == "table_index_expression" then
+		local row_node = base_node[5][2]
+		local integer_key = native_integer_index(ctx, row_node)
+		if integer_key or (row_node[1] == "identifier" and ctx:get_variable_cpp_type(row_node[3]) == "LuaValue") then
+			local rows = translate_node(ctx, base_node[5][1], depth + 2)
+			local row = translate_node(ctx, row_node, depth + 2)
+			local outer = ctx:get_dynamic_access_cache()
+			local inner = ctx:get_dynamic_access_cache()
+			local method = integer_key and ".get_nested_integer(" or ".get_nested_key("
+			return outer .. method .. rows .. ", " .. row .. ", " .. inner ..
+				", " .. cpp_integer_literal(index_node[2]) .. ")"
+		end
 	end
 	local translated_base = translate_node(ctx, base_node, depth + 1)
 	local translated_index = translate_node(ctx, index_node, depth + 1)
@@ -1390,7 +1407,7 @@ local function numeric_argument_type(ctx, arg)
 	end
 end
 
-local function specialize_numeric_call(ctx, info, node, arguments)
+local function specialize_numeric_call(ctx, info, node, arguments, opts)
 	if not info.simple_returns or ctx.async_mode then return end
 	local bindings = {}
 	for i, param in ipairs(info.parameters) do
@@ -1399,15 +1416,19 @@ local function specialize_numeric_call(ctx, info, node, arguments)
 		if arg and not tp then return end
 		bindings[param[3]] = { code = arguments[i], tp = tp }
 	end
-	local results = {}
+	local results, types = {}, {}
 	for i, expr in ipairs(info.simple_returns) do
-		local code = numeric_return(expr, bindings)
+		local code, tp = numeric_return(expr, bindings)
 		if not code then return end
-		results[i] = code
+		results[i], types[i] = code, tp
 	end
 	if info.packed_return then
+		if opts.unpack_locally then
+			return "std::make_tuple(" .. table.concat(results, ", ") .. ")", types
+		end
 		return "std::array<LuaValue, " .. #results .. ">{" .. table.concat(results, ", ") .. "}"
 	end
+	if opts.numeric_operand then return results[1], types[1] end
 	return "LuaValue(" .. results[1] .. ")"
 end
 
@@ -1577,10 +1598,10 @@ register_handler("call_expression", function(ctx, node, depth, opts)
 				for i = 1, direct_callable_info.arity do adapted[i] = evaluated[i] or "LuaValue()" end
 				specialized_args = table.concat(adapted, ", ")
 			end
-			local call_expr = specialize_numeric_call(ctx, direct_callable_info, node, actual_args) or
-				(direct_callable_info.specialized_name .. "(" .. specialized_args .. ")")
-			local result_type = direct_callable_info.native_signature and direct_callable_info.native_signature.return_type or "LuaValue"
-			if unpack_locally then return call_expr, "packed_results" end
+			local call_expr, numeric_type = specialize_numeric_call(ctx, direct_callable_info, node, actual_args, opts)
+			call_expr = call_expr or (direct_callable_info.specialized_name .. "(" .. specialized_args .. ")")
+			if unpack_locally then return call_expr, numeric_type or "packed_results" end
+			local result_type = numeric_type or (direct_callable_info.native_signature and direct_callable_info.native_signature.return_type) or "LuaValue"
 			if packed and not opts.discard then call_expr = "std::move(" .. call_expr .. "[0])" end
 			if opts.no_temp then
 				return call_expr, result_type
@@ -1964,7 +1985,7 @@ register_handler("local_declaration", function(ctx, node, depth, opts)
 		end
 	end
 	
-	local function_call_results_var = nil
+	local function_call_results_var, packed_types
 	local has_function_call_expr = false
 	local first_call_expr_index = -1
 	
@@ -1987,7 +2008,8 @@ register_handler("local_declaration", function(ctx, node, depth, opts)
 				{ multiret = true, unpack_locally = true })
 			local stmts = ctx:flush_statements()
 			cpp_code = cpp_code .. stmts
-			if result_type == "packed_results" then
+			if result_type == "packed_results" or type(result_type) == "table" then
+				if type(result_type) == "table" then packed_types = result_type end
 				function_call_results_var = "packed_results_" .. ctx:get_unique_id()
 				cpp_code = cpp_code .. "auto " .. function_call_results_var .. " = " .. ret_buf .. ";\n"
 			else
@@ -2013,12 +2035,17 @@ register_handler("local_declaration", function(ctx, node, depth, opts)
 			tp = init_types[i]
 		elseif has_function_call_expr and i >= first_call_expr_index then
 			local offset = i - first_call_expr_index
-			initial_value_code = "get_return_value(" .. function_call_results_var .. ", " .. offset .. ")"
-			tp = "LuaValue"
+			if packed_types then
+				if packed_types[offset + 1] then
+					initial_value_code = "std::get<" .. offset .. ">(" .. function_call_results_var .. ")"
+					tp = packed_types[offset + 1]
+				end
+			else
+				initial_value_code = "get_return_value(" .. function_call_results_var .. ", " .. offset .. ")"
+			end
 		end
-		
+
 		local cpp_type = ctx:getCppType(var_node[3], tp)
-		
 		if cpp_type == "long long" then
 			initial_value_code = ctx:to_long_long(initial_value_code, tp)
 		elseif cpp_type == "double" then
@@ -2030,7 +2057,15 @@ register_handler("local_declaration", function(ctx, node, depth, opts)
 		end
 		
 		cpp_code = cpp_code .. cpp_type .. " " .. var_name .. " = " .. initial_value_code .. ";\n"
-		ctx:declare_variable(var_node[3], cpp_type)
+		-- Keep the normal local for captures and dynamic reads. Arithmetic
+		-- can reuse the tuple directly while the binding is unchanged.
+		if packed_types and i >= first_call_expr_index and tp ~= "LuaValue" and
+			cpp_type == "LuaValue" and not ctx:is_reassigned(var_node[3]) then
+			ctx:declare_variable(var_node[3], {cpp_type = cpp_type,
+				numeric_result = {code = initial_value_code, tp = tp}})
+		else
+			ctx:declare_variable(var_node[3], cpp_type)
+		end
 		cpp_code = cpp_code .. ctx:frame_root_guard_code(var_node[3])
 	end
 	
@@ -2234,6 +2269,8 @@ end
 local function copy_declaration_info(info)
 	local copy = {}
 	for key, value in pairs(info or empty_table) do copy[key] = value end
+	-- The original result tuple belongs to the enclosing stack frame.
+	copy.numeric_result = nil
 	return copy
 end
 
@@ -2628,7 +2665,7 @@ register_handler("function_declaration", function(ctx, node, depth, opts)
 	end
 
 	-- Materialized locals need a cell for references to themselves.
-	if is_local and func_name then
+	if is_local and func_name and node:meta().references_self then
 		ptr_name = func_name .. "_ptr_" .. ctx:get_unique_id()
 		local sanitized_var_name = sanitize_cpp_identifier(func_name)
 		ctx:declare_variable(sanitized_var_name, { is_ptr = true, ptr_name = ptr_name })
@@ -2665,7 +2702,7 @@ register_handler("function_declaration", function(ctx, node, depth, opts)
 			local var_name = sanitize_cpp_identifier(func_name)
 			return prev_stmts .. "LuaValue " .. var_name .. " = " .. callable_expr .. ";\n" ..
 				ctx:frame_root_guard_code(func_name) ..
-				ptr_name .. "->callable = " .. var_name .. ";\n"
+				(ptr_name and (ptr_name .. "->callable = " .. var_name .. ";\n") or "")
 		else
 			return prev_stmts .. "_G->set(\"" .. func_name .. "\", " .. callable_expr .. ");\n"
 		end
@@ -2890,13 +2927,10 @@ register_handler("for_numeric_statement", function(ctx, node, depth)
 	end
 	local step_stmts = ctx:flush_statements()
 
-	local is_integer_loop = true
-	if step_node and step_node[1] == "number" then
-		is_integer_loop = false
-	elseif step_type == "double" or start_type == "double" or end_type == "double" then
-		is_integer_loop = false
-	end
-	
+	local float_limit = end_type == "double" and start_type == "long long" and step_type == "long long"
+	local is_integer_loop = (not step_node or step_node[1] ~= "number") and
+		step_type ~= "double" and start_type ~= "double" and (end_type ~= "double" or float_limit)
+
 	local known_step = nil
 	if not step_node then 
 		known_step = 1 
@@ -2920,9 +2954,17 @@ register_handler("for_numeric_statement", function(ctx, node, depth)
 	if end_stmts ~= "" then cpp_block = cpp_block .. end_stmts end
 	if step_stmts ~= "" then cpp_block = cpp_block .. step_stmts end
 	
-	cpp_block = cpp_block .. "    const " .. cpp_type .. " " .. stop_var .. " = " .. end_cpp .. ";\n"
-	cpp_block = cpp_block .. "    const " .. cpp_type .. " " .. step_var .. " = " .. step_cpp .. ";\n"
-	
+	if float_limit then
+		local raw_limit = "raw_limit_" .. loop_id
+		cpp_block = cpp_block .. "    const double " .. raw_limit .. " = " .. end_val .. ";\n" ..
+			"    const long long " .. step_var .. " = " .. step_cpp .. ";\n" ..
+			"    if (const auto " .. stop_var .. " = lua_integer_for_limit(" .. raw_limit .. ", " .. step_var .. ")) {\n"
+		stop_var = "*" .. stop_var
+	else
+		cpp_block = cpp_block .. "    const " .. cpp_type .. " " .. stop_var .. " = " .. end_cpp .. ";\n"
+		cpp_block = cpp_block .. "    const " .. cpp_type .. " " .. step_var .. " = " .. step_cpp .. ";\n"
+	end
+
 	local comparison = ""
 	if known_step then
 		if known_step > 0 then
@@ -2937,7 +2979,12 @@ register_handler("for_numeric_statement", function(ctx, node, depth)
 	cpp_block = cpp_block .. "    for (" .. cpp_type .. " " .. var_name .. " = " .. start_cpp .. "; " .. comparison .. "; " .. var_name .. " += " .. step_var .. ") {\n"
 	
 	local inner_body = translate_node(ctx, body_node, depth + 1, { no_braces = true })
-	cpp_block = cpp_block .. inner_body .. "    }\n}\n"
+	if float_limit then
+		-- A saturated limit can include the last representable integer.
+		inner_body = inner_body .. "    if (" .. step_var .. " > 0 ? " .. var_name ..
+			" > LLONG_MAX - " .. step_var .. " : " .. var_name .. " < LLONG_MIN - " .. step_var .. ") break;\n"
+	end
+	cpp_block = cpp_block .. inner_body .. "    }\n" .. (float_limit and "    }\n" or "") .. "}\n"
 	ctx:restore_scope(saved_scope)
 	ctx:restore_frame_roots(saved_frame_roots)
 	

@@ -36,7 +36,19 @@ struct LuaRetBufGuard {
 };
 
 struct LuaString : public LuaRefCounted {
+private:
+    friend class LuaValue;
+    friend class LuaObject;
     std::string str;
+    // If a table already interned this key, reuse its tagged identity.
+    // The extra word fits in the existing 64-byte slab class on x86-64.
+    uint64_t interned_key{0};
+public:
+    // Only the unique-owner concatenation paths mutate an existing string.
+    std::string& writable() noexcept {
+        interned_key = 0;
+        return str;
+    }
     LuaString(std::string_view s) : str(s) {}
     LuaString(std::in_place_t, std::string&& s) : str(std::move(s)) {}
 
@@ -728,12 +740,12 @@ public:
 
 private:
 	friend class LuaObject;
-	static constexpr size_t INLINE_STORAGE = size_t{1} << (sizeof(size_t) * CHAR_BIT - 1);
+	static constexpr uint32_t INLINE_STORAGE = uint32_t{1} << 31;
 	LuaValue* data_{nullptr};
-	size_t size_{0};
-	size_t capacity_{0};
+	uint32_t size_{0};
+	uint32_t capacity_{0};
 
-	LuaTableArray(LuaValue* storage, size_t capacity) noexcept
+	LuaTableArray(LuaValue* storage, uint32_t capacity) noexcept
 		: data_(storage), capacity_(capacity ? capacity | INLINE_STORAGE : 0) {}
 	[[nodiscard]] size_t capacity() const noexcept { return capacity_ & ~INLINE_STORAGE; }
 	void release_storage() noexcept;
@@ -766,10 +778,8 @@ public:
 		Unm, Eq, Lt, Le, Concat, Count
 	};
 	struct MetamethodCacheEntry {
-		LuaObject* source{nullptr};
-		uint64_t version{0};
-		uint32_t valid_mask{0};
-		LuaValue values[static_cast<size_t>(Metamethod::Count)];
+		uint64_t layout_version{0};
+		std::array<const LuaValue*, static_cast<size_t>(Metamethod::Count)> slots{};
 	};
 	struct MetamethodRef { const LuaValue* index; const LuaValue* newindex; };
 	
@@ -784,23 +794,55 @@ public:
 		LuaValue first;
 		LuaValue second;
 	};
+	using PropMap = LuaFlatMap;
 	class SmallProperties {
-		using Overflow = std::vector<PropPair, PoolAllocator<PropPair>>;
-		// Only one representation is live. Sharing storage leaves room in the
-		// table's slab block for the first two array elements.
-		std::variant<std::monostate, PropPair, Overflow> storage_;
+		// The short list never exceeds SMALL_TABLE_THRESHOLD. Keep its
+		// counters next to the pointer so it fits in the space of one pair.
+		struct List {
+			PropPair* data;
+			uint8_t size{0};
+			uint8_t capacity;
+
+			explicit List(uint8_t count)
+				: data(PoolAllocator<PropPair>{}.allocate(count)), capacity(count) {}
+			List(const List&) = delete;
+			List& operator=(const List&) = delete;
+			List(List&& other) noexcept
+				: data(std::exchange(other.data, nullptr)), size(other.size), capacity(other.capacity) {}
+			~List() {
+				if (!data) return;
+				std::destroy_n(data, size);
+				PoolAllocator<PropPair>{}.deallocate(data, capacity);
+			}
+		};
+		using Map = std::unique_ptr<PropMap>;
+		std::variant<std::monostate, PropPair, List, Map> storage_;
 
 	public:
+		PropMap* map() noexcept {
+			auto* ptr = std::get_if<Map>(&storage_);
+			return ptr ? ptr->get() : nullptr;
+		}
+		const PropMap* map() const noexcept {
+			auto* ptr = std::get_if<Map>(&storage_);
+			return ptr ? ptr->get() : nullptr;
+		}
+		PropMap& promote() {
+			if (auto* existing = map()) return *existing;
+			auto next = std::make_unique<PropMap>();
+			for (const auto& pair : *this) (*next)[pair.first] = pair.second;
+			return *storage_.emplace<Map>(std::move(next));
+		}
 		std::size_t size() const noexcept {
-			if (auto* many = std::get_if<Overflow>(&storage_)) return many->size();
+			if (auto* many = std::get_if<List>(&storage_)) return many->size;
 			return std::holds_alternative<PropPair>(storage_) ? 1 : 0;
 		}
 		PropPair* data() noexcept {
-			if (auto* many = std::get_if<Overflow>(&storage_)) return many->data();
+			if (auto* many = std::get_if<List>(&storage_)) return many->data;
 			return std::get_if<PropPair>(&storage_);
 		}
 		const PropPair* data() const noexcept {
-			if (auto* many = std::get_if<Overflow>(&storage_)) return many->data();
+			if (auto* many = std::get_if<List>(&storage_)) return many->data;
 			return std::get_if<PropPair>(&storage_);
 		}
 		PropPair* begin() noexcept { return data(); }
@@ -812,14 +854,12 @@ public:
 
 		void reserve(std::size_t count) {
 			if (count <= 1) return;
-			if (auto* many = std::get_if<Overflow>(&storage_)) {
-				many->reserve(count);
-				return;
-			}
-			Overflow next;
-			next.reserve(count);
-			if (auto* one = std::get_if<PropPair>(&storage_)) next.push_back(std::move(*one));
-			storage_.emplace<Overflow>(std::move(next));
+			if (auto* many = std::get_if<List>(&storage_); many && count <= many->capacity) return;
+			if (count > SMALL_TABLE_THRESHOLD) throw std::length_error("too many small properties");
+			List next(static_cast<uint8_t>(count));
+			if (size()) std::uninitialized_move_n(data(), size(), next.data);
+			next.size = static_cast<uint8_t>(size());
+			storage_.emplace<List>(std::move(next));
 		}
 		void push_back(PropPair value) {
 			if (std::holds_alternative<std::monostate>(storage_)) {
@@ -827,33 +867,38 @@ public:
 				return;
 			}
 			if (std::holds_alternative<PropPair>(storage_)) reserve(2);
-			std::get<Overflow>(storage_).push_back(std::move(value));
+			auto* list = &std::get<List>(storage_);
+			if (list->size == list->capacity) {
+				if (list->size == SMALL_TABLE_THRESHOLD) throw std::length_error("too many small properties");
+				reserve(std::min<size_t>(2 * list->capacity, SMALL_TABLE_THRESHOLD));
+				list = &std::get<List>(storage_);
+			}
+			std::construct_at(list->data + list->size, std::move(value));
+			++list->size;
 		}
-		void erase(const PropPair* position) {
-			if (auto* many = std::get_if<Overflow>(&storage_))
-				many->erase(many->begin() + (position - many->data()));
-			else clear();
+		void erase(PropPair* position) {
+			if (auto* many = std::get_if<List>(&storage_)) {
+				std::move(position + 1, end(), position);
+				std::destroy_at(many->data + --many->size);
+			} else clear();
 		}
 		void clear() noexcept { storage_.emplace<std::monostate>(); }
 	};
 	SmallProperties small_props;
-	using PropMap = LuaFlatMap;
-	std::unique_ptr<PropMap> properties;
-	
 	LuaTableArray array_part;
 	LuaObject* metatable = nullptr;
 	// Zero means no slot cache holds this layout. Value overwrites preserve
 	// cached slots, while structural changes invalidate them.
 	uint64_t layout_version{0};
-	uint64_t semantic_version{1};
 	
-	static const size_t SMALL_TABLE_THRESHOLD = 8; // Shrink threshold to keep small_props small
+	static constexpr size_t SMALL_TABLE_THRESHOLD = 8;
 
 	static LuaValue intern_key(const LuaValue& v) {
 		const auto raw = v.raw_data();
-		if ((raw & TAG_MASK) == TAG_STRING && !(raw & 1ULL))
-			return LuaValue(v.get<std::string_view>());
-		return v;
+		if ((raw & TAG_MASK) != TAG_STRING || (raw & 1ULL)) return v;
+		auto* text = reinterpret_cast<LuaString*>(raw & PAYLOAD_MASK);
+		if (!text->interned_key) text->interned_key = LuaValue(std::string_view(text->str)).raw_data();
+		return LuaValue::from_raw(text->interned_key);
 	}
 
 	static LuaObject* create();
@@ -891,20 +936,23 @@ public:
 	void table_insert(const LuaValue& value);
 	void table_insert(long long pos, const LuaValue& value);
 
-	// Metamethod values live in a lazy sidecar so empty/base tables remain
-	// compact. One source/version pair validates every bit in the cache.
+	// Only a table used as a metatable needs a cache. Slots borrow that
+	// table's own properties and add no ownership edges to the GC graph.
 	std::unique_ptr<MetamethodCacheEntry> metamethod_cache;
 	
 	// Inside class LuaObject:
 	inline MetamethodRef get_cached_metamethods() {
 		return { &get_metamethod(Metamethod::Index), &get_metamethod(Metamethod::NewIndex) };
 	}
+	// Borrow until the next mutation. Own a copy across calls into Lua.
 	const LuaValue& get_metamethod(Metamethod method);
 	void invalidate_metamethods();
 	[[nodiscard]] bool has_metamethod_sidecar() const noexcept {
-		return static_cast<bool>(metamethod_cache);
+		return metatable && metatable->metamethod_cache;
 	}
-	void note_value_mutation() { ++semantic_version; }
+	// Inherited field caches depend on the value of __index itself.
+	// Ordinary tables keep their layout version on a value overwrite.
+	void note_value_mutation() { if (metamethod_cache) layout_version = 0; }
 	void note_structural_mutation();
 	uint64_t cache_layout_version() noexcept;
 
@@ -926,7 +974,7 @@ public:
 	static std::string_view intern(std::string_view sv);
 	static const LuaValue& get_single_char(unsigned char c);
 private:
-	struct InlineArray { size_t capacity; };
+	struct InlineArray { uint32_t capacity; };
 	LuaObject(InlineArray array);
 	void* operator new(size_t size, InlineArray array) {
 		return LuaObject::operator new(size + array.capacity * sizeof(LuaValue));
@@ -1053,7 +1101,7 @@ struct LuaMemberCache {
 			base->layout_version == object_version &&
 			(value_owner == base ||
 				(value_owner && base->metatable == metatable &&
-				 metatable->semantic_version == metatable_version &&
+				 metatable->layout_version == metatable_version &&
 				 value_owner->layout_version == owner_version_or_offset))) [[likely]] {
 			return *value;
 		}
@@ -1083,6 +1131,21 @@ struct LuaAccessCache {
 		if (const auto* slot = present_integer(base, index)) [[likely]] return *slot;
 		return integer_miss(base, index);
 	}
+	// Check a previously observed field offset against the current row's
+	// key. An inherited field or a different layout needs an owning read.
+	template<class Base>
+	LUAX_FORCE_INLINE LuaValue get_row_field(const Base& base, long long row, LuaMemberCache& field) {
+		if (const auto* item = present_integer(base, row)) {
+			if ((item->raw_data() & TAG_MASK) == TAG_OBJECT) {
+				auto& fields = reinterpret_cast<LuaObject*>(item->raw_data() & PAYLOAD_MASK)->small_props;
+				const auto offset = field.owner_version_or_offset;
+				if (offset < fields.size() && fields[offset].first.raw_data() == field.key.raw_data() &&
+					!fields[offset].second.is_nil()) return fields[offset].second;
+			}
+			return field.get(LuaValue(*item));
+		}
+		return field.get(integer_miss(base, row));
+	}
 	template<class Base>
 	LUAX_FORCE_INLINE LuaValue get_nested_integer(const Base& base, long long row,
 			LuaAccessCache& inner, long long column) {
@@ -1092,6 +1155,25 @@ struct LuaAccessCache {
 			return inner.integer_miss(LuaValue(*item), column);
 		}
 		return inner.get_integer(integer_miss(base, row), column);
+	}
+	// Look up a boxed row key once and borrow the row for a plain array
+	// read. Keep it alive before an inner miss can invoke a metamethod.
+	LUAX_FORCE_INLINE LuaValue get_nested_key(LuaObject* base, const LuaValue& row,
+			LuaAccessCache& inner, long long column) {
+		if (row.index() == INDEX_INTEGER) return get_nested_integer(base, row.get<long long>(), inner, column);
+		if (!base || row.index() != INDEX_STRING) return inner.get_integer(get(base, row), column);
+		const auto* item = base->find_prop(row);
+		if (item && !item->is_nil()) {
+			if (const auto* slot = present_integer(*item, column)) return *slot;
+			return inner.integer_miss(LuaValue(*item), column);
+		}
+		return inner.get_integer(base->get_item(row), column);
+	}
+	LUAX_FORCE_INLINE LuaValue get_nested_key(const LuaValue& base, const LuaValue& row,
+			LuaAccessCache& inner, long long column) {
+		if ((base.raw_data() & TAG_MASK) == TAG_OBJECT) [[likely]]
+			return get_nested_key(base.get<LuaObject*>(), row, inner, column);
+		return inner.get_integer(lua_get_member(base, row), column);
 	}
 	template<class Base>
 	LUAX_FORCE_INLINE bool truthy_integer(const Base& base, long long index);
@@ -1179,6 +1261,21 @@ extern LuaObject* _G;
 // Global helper functions
 void print_value(const LuaValue& value);
 void luax_cleanup();
+
+// Lua uses an integer control variable when the initial value and step
+// are integers. Round a floating limit toward the last reachable integer.
+// Check the range before converting, since double(LLONG_MAX) is 2^63.
+inline std::optional<long long> lua_integer_for_limit(double limit, long long step) {
+	if (step == 0) throw std::runtime_error("'for' step is zero");
+	if (step > 0) {
+		if (!(limit >= -0x1p63)) return std::nullopt;
+		if (limit >= 0x1p63) return LLONG_MAX;
+		return static_cast<long long>(std::floor(limit));
+	}
+	if (!(limit < 0x1p63)) return std::nullopt;
+	if (limit <= -0x1p63) return LLONG_MIN;
+	return static_cast<long long>(std::ceil(limit));
+}
 
 template <typename T, typename U>
 inline long long lua_floor_div(T a, U b) {
@@ -1571,7 +1668,7 @@ inline void call_lua_value(const LuaValue& callable, const LuaValue* args, size_
 	if (idx == INDEX_OBJECT) [[unlikely]] {
 		const auto& obj = callable.get<LuaObject*>();
 		if (obj) {
-			const LuaValue& call_handler = obj->get_metamethod(LuaObject::Metamethod::Call);
+			const LuaValue call_handler = obj->get_metamethod(LuaObject::Metamethod::Call);
 			if (is_lua_truthy(call_handler)) {
 				if (n_args <= 7) [[likely]] {
 					LuaValue stack_args[8];
@@ -1962,11 +2059,11 @@ inline bool lua_try_binary_metamethod(const LuaValue& a, const LuaValue& b,
 		LuaObject::Metamethod method, LuaValue& result) {
 	if (a.index() == INDEX_OBJECT) {
 		const LuaValue& handler = a.get<LuaObject*>()->get_metamethod(method);
-		if (!handler.is_nil()) { result = lua_call2(handler, a, b); return true; }
+		if (!handler.is_nil()) { result = lua_call2(LuaValue(handler), a, b); return true; }
 	}
 	if (b.index() == INDEX_OBJECT) {
 		const LuaValue& handler = b.get<LuaObject*>()->get_metamethod(method);
-		if (!handler.is_nil()) { result = lua_call2(handler, a, b); return true; }
+		if (!handler.is_nil()) { result = lua_call2(LuaValue(handler), a, b); return true; }
 	}
 	return false;
 }
@@ -1983,7 +2080,7 @@ inline LuaValue operator-(const LuaValue& a) {
 	if (a.index() == INDEX_DOUBLE) [[likely]] return -a.get<double>();
 	if (a.index() == INDEX_OBJECT) {
 		const LuaValue& handler = a.get<LuaObject*>()->get_metamethod(LuaObject::Metamethod::Unm);
-		if (!handler.is_nil()) return lua_call2(handler, a, a);
+		if (!handler.is_nil()) return lua_call2(LuaValue(handler), a, a);
 	}
 	throw std::runtime_error("attempt to perform arithmetic on a " + get_lua_type_name(a) + " value");
 }
@@ -2179,7 +2276,7 @@ inline LuaValue lua_get_length(const LuaValue& val) {
 		auto* obj = val.get<LuaObject*>();
 		const LuaValue& len_meta = obj->get_metamethod(LuaObject::Metamethod::Len);
 		if (!len_meta.is_nil()) {
-			return lua_call1(len_meta, val);
+			return lua_call1(LuaValue(len_meta), val);
 		}
 		return static_cast<long long>(obj->array_part.size());
 	}
@@ -2190,10 +2287,7 @@ inline long long lua_get_length_int(const LuaValue& val) {
 	if (val.index() == INDEX_STRING) return static_cast<long long>(val.get<std::string_view>().length());
 	if (val.index() == INDEX_OBJECT) {
 		auto* obj = val.get<LuaObject*>();
-		const LuaValue& len_meta = obj->get_metamethod(LuaObject::Metamethod::Len);
-		if (!len_meta.is_nil()) {
-			return static_cast<long long>(to_double(lua_call1(len_meta, val)));
-		}
+		if (obj->metatable) return get_long_long(lua_get_length(val));
 		return static_cast<long long>(obj->array_part.size());
 	}
 	throw std::runtime_error("attempt to get length of a " + get_lua_type_name(val) + " value");
@@ -2315,9 +2409,9 @@ inline bool lua_equals(const LuaValue& a, const LuaValue& b) {
 	if (LuaValueEq{}(a, b)) return true;
 	if ((a.raw_data() & TAG_MASK) == TAG_OBJECT && (b.raw_data() & TAG_MASK) == TAG_OBJECT) {
 		const LuaValue& left_eq = a.get<LuaObject*>()->get_metamethod(LuaObject::Metamethod::Eq);
-		if (!left_eq.is_nil()) return is_lua_truthy(lua_call2(left_eq, a, b));
+		if (!left_eq.is_nil()) return is_lua_truthy(lua_call2(LuaValue(left_eq), a, b));
 		const LuaValue& right_eq = b.get<LuaObject*>()->get_metamethod(LuaObject::Metamethod::Eq);
-		if (!right_eq.is_nil()) return is_lua_truthy(lua_call2(right_eq, a, b));
+		if (!right_eq.is_nil()) return is_lua_truthy(lua_call2(LuaValue(right_eq), a, b));
 	}
 	return false;
 }
@@ -2337,7 +2431,7 @@ inline LuaValue LuaObject::get_item(const LuaValue& key) {
 	}
 	// Fast path: interned string key (pooled bit set) -> direct raw comparison in small_props
 	if (tag == TAG_STRING && (raw & 1ULL)) [[likely]] {
-		if (!properties) [[likely]] {
+		if (auto* properties = small_props.map(); !properties) [[likely]] {
 			for (auto& p : small_props) {
 				if (p.first.raw_data() == raw) return p.second;
 			}
