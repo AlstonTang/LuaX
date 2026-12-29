@@ -1,5 +1,26 @@
-Note: Profiling done on a laptop with an AMD Ryzen 9 8940 HX processor on Ubuntu 24.04 LTS with performance mode set to "Performance"
-- Timings may vary depending on hardware and thermal throttling (for laptops). I suggest profiling a few times in consistent environments to get more precise estimations.
+# LuaX performance history
+
+**[Milestone M1](README.md#milestones) · December 28, 2026.** Compiled
+LuaX recorded lower median self-transpilation times than Lua 5.4.6 for
+both raw and formatted C++. Raw mode skips the formatter, so its narrow
+lead shows that the speedup extends beyond formatting.
+
+The profiles below follow the work from the earliest timings through M1.
+Each comparison uses the source tree at the time of measurement.
+
+- [December 27 profile](#self-transpilation-profile-2026-12-27) shows the
+  original gap in both modes.
+- [Raw mode investigation](#raw-self-transpilation-profile-2026-12-28)
+  traces reference counting and the cost of shutdown.
+- [Direct recursion and cached type names](#direct-recursive-calls-and-cached-type-names-2026-12-28)
+  brought raw self-transpilation to parity.
+- [Generic iteration and nested helpers](#generic-iteration-and-nested-helpers-2026-12-28)
+  covers the M1 results, including memory use and remaining bottlenecks.
+
+Measurements used an AMD Ryzen 9 8940HX laptop running Ubuntu 24.04 LTS
+in performance mode. Thermal throttling and system load can affect small
+differences. [Repeat the stage profile](benchmarks/README.md#self-transpilation)
+on the same machine when comparing builds.
 
 # Interpreter transpilation speed
 (Running `lua5.4 src/luax.lua -t src/luax.lua -b build -o build/luax`)
@@ -611,3 +632,277 @@ The runtime test for a receiver rebound inside `__index` passes when the
 callback references the same binding. An existing limitation persists in
 both builds for escaped Lua closures that capture a local by value. In that
 case rebinding inside the closure can leave the outer local unchanged.
+
+### Raw self-transpilation profile, 2026-12-28
+
+At `3a76f73`, LuaX took **164.92 ms** versus **153.11 ms** for Lua 5.4.6
+in raw mode. LuaX lost all 13 raw pairs. Roughly half of the gap appeared
+after the completion message. In formatted mode the same builds took 179.45
+and 184.35 ms respectively. Formatting itself took 15.37 versus 26.70 ms
+of CPU time, which explains why the raw comparison looks so different.
+
+The release comparison used `python3 tooling/profile_self.py --runs 13
+--warmups 2` with the O3 self-build, fresh directories, alternating order
+and no C++ compilation. Each mode produced byte-identical files between
+engines. Raw C++ sources and headers totaled 1,233,305 bytes. Median peak
+RSS was 39.1 MiB for LuaX and 25.5 MiB for Lua.
+
+| Raw interval | LuaX ms | Lua 5.4 ms | LuaX minus Lua ms |
+|---|---:|---:|---:|
+| Tokenizing, CPU | 9.13 | 26.83 | −17.70 |
+| Building the AST, CPU | 30.25 | 21.92 | +8.33 |
+| Last AST to first C++ generation, CPU | 6.84 | 4.39 | +2.45 |
+| Generating C++, CPU | 96.96 | 82.94 | +14.02 |
+| Start to completion message, wall | 153.13 | 147.12 | +6.01 |
+| Completion message to exit, wall | 11.91 | 6.44 | +5.47 |
+
+Each row uses independent medians. CPU stages exclude startup, some work
+between modules, output and shutdown. The wall intervals include those costs.
+
+#### Where allocation and reference traffic went
+
+A separate, single-threaded counting build took snapshots at the progress
+messages. The pool includes large fallback requests. Ordinary C++ `operator
+new` covers additional storage such as string buffers and vectors. The
+columns measure cumulative requests, so they cannot be read as live memory.
+The copy column counts bytes through the instrumented libstdc++ 13
+`char_traits<char>::copy` and `move` paths in the generated code and runtime.
+It excludes operations such as single-character writes and copies inside
+prebuilt libraries. Retains and releases count actual intrusive reference
+operations, excluding numbers and interned strings.
+
+| LuaX stage | Pool requests | Pool MiB | Ordinary new calls | New MiB | Retains | Releases | String copy bytes |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Tokenizing | 98,413 | 8.27 | 2,073 | 1.37 | 263,015 | 201,321 | 346,514 |
+| AST | 103,155 | 14.15 | 21,256 | 7.77 | 1,606,222 | 1,427,000 | 935 |
+| Last AST to first C++ | 37,300 | 1.71 | 17,400 | 2.45 | 326,866 | 314,339 | 438,877 |
+| C++ generation | 413,212 | 43.94 | 87,072 | 31.38 | 4,670,423 | 4,665,103 | 30,191,741 |
+| Local destruction after message | 0 | 0 | 1 | <0.01 | 0 | 77,790 | 89 |
+| Runtime cleanup through pool cleanup | 0 | 0 | 27 | 3.68 | 58,468 | 182,229 | 0 |
+
+Lua 5.4 used a separate `lua_setallocf` probe. Its fresh allocations and
+reallocations have different boundaries from LuaX pool and C++ requests.
+Resize bytes are the full requested new sizes. Lua's string counts use the
+allocator's new-object tag and LuaX counts owned `LuaString` objects, which
+exclude interned strings.
+
+| Stage | Lua fresh calls | Lua fresh MiB | Lua resizes | Resize MiB | Tables, LuaX / Lua | Strings, LuaX / Lua |
+|---|---:|---:|---:|---:|---:|---:|
+| Tokenizing | 73,119 | 2.90 | 15,339 | 2.82 | 36,218 / 36,218 | 57,018 / 773 |
+| AST | 223,086 | 10.49 | 73,630 | 2.22 | 101,039 / 101,039 | 6 / 12 |
+| Last AST to first C++ | 350 | 0.02 | 1 | 0.01 | 6 / 4 | 37,278 / 323 |
+| C++ generation | 351,163 | 47.91 | 16,325 | 9.28 | 96,059 / 96,059 | 222,826 / 61,776 |
+
+Because `perf` recording was unavailable, a process CPU timer sampled the
+release executable across 100 fresh raw translations. The percentages
+below are approximate shares of instruction-pointer samples in each stage.
+They cannot establish how much time an optimization will save.
+
+- **AST construction** spent 28% of 3,168 samples in table construction,
+  pool allocation and GC registration. The parser built 37,505 five-element
+  array literals plus 63,534 small tables. String copying was negligible.
+- **C++ generation** spent 14% of 9,781 samples in property access, flat
+  maps, key hashing and equality, and 6% in Lua pattern matching. It
+  acquired 376,744 return buffers, 358,684 at depths beyond the eight
+  inline slots. The overflow deque reuses slots. These counts measure
+  accesses, not fresh allocations.
+- **Built-in `type()`** allocated 36,775 owned strings during the interval
+  before C++ generation and 102,144 more during generation. In
+  `lib/init.cpp`, `lua_type` boxes the `std::string` from
+  `get_lua_type_name` even when the caller only compares it to `"table"`.
+
+#### Why exit was expensive
+
+The 46 incremental collection steps visited 2,944 nodes and collected 66.
+The final full collection examined 58,530 nodes and collected 58,468.
+Only 188 of the collected nodes belonged to cycles. Most were ordinary
+objects reachable from cycles. A single three-object cycle reached 53,441
+nodes. The generated recursive `scan` in `analyze_overrides` captures its
+call cell and analysis tables. The cell owns the callable, which owns the
+environment, keeping the captured tables and their AST references alive.
+
+Two diagnostic switches in one isolated O3 binary tested that explanation.
+One cleared just this recursive call cell after the last invocation of
+`scan`. The other reused fixed type names inside the built-in `type`.
+Each configuration ran twice for warm-up and 20 times in rotating order.
+All 88 runs matched the raw release output byte for byte. The diagnostic
+build had its own timing hooks and control. Only compare rows within this
+table. The last column is the median of paired wall differences.
+
+| Diagnostic configuration | Final nodes collected | Full GC CPU ms | Local destruction CPU ms | Wall ms | Paired wall change ms |
+|---|---:|---:|---:|---:|---:|
+| Control | 58,468 | 10.07 | 3.39 | 172.91 | — |
+| Clear the scan cell | 487 | 0.06 | 9.79 | 169.24 | −3.99 |
+| Reuse type names | 58,474 | 10.16 | 3.35 | 169.75 | −2.81 |
+| Both | 494 | 0.06 | 9.70 | 165.30 | −7.35 |
+
+Clearing the cycle moved much of the work into reference-counted
+destruction. The two probes together improved 19 of 20 pairs. Neither
+probe was part of the profiled release. The general codegen opportunity is to avoid
+strong self-references for recursive functions proven unable to escape.
+An escaping closure must keep recursion working after its defining scope
+returns. Reusing built-in type names is a smaller independent runtime
+change. These results give both changes a stronger basis than replacing
+the collector or allocator wholesale.
+
+### Direct recursive calls and cached type names, 2026-12-28
+
+The follow-up implements both optimizations for compiled programs. A
+synchronous recursive local used only as a direct callee receives the
+lambda itself by reference. Its scratch results stay in that invocation's
+stack frame. This avoids both the owning cycle and a thread-local buffer
+lookup on every recursive call. Passing the function as a value, capturing
+it in another function or allowing it to suspend keeps the owning path.
+
+The built-in `type` now reuses interned names. The one-argument dispatch
+path checks the resolved function pointer before skipping the result
+buffer, so aliases benefit and replacements still run.
+
+#### Reference traffic
+
+The same counters as above measured one fresh raw run of each compiler on
+the updated input tree. The baseline was the saved pre-change build at
+`3a76f73`. Its input here includes the new code generator, so the counts
+differ slightly from the earlier profile. Each compiler emits its own
+version of the generated C++.
+
+| Per raw run | Previous LuaX | Updated LuaX | Reduction |
+|---|---:|---:|---:|
+| Retains | 7,020,151 | 6,400,228 | 8.8% |
+| Releases | 7,020,120 | 6,400,197 | 8.8% |
+| Pool requests | 661,900 | 505,491 | 23.6% |
+| Owned strings | 324,692 | 177,787 | 45.2% |
+| Measured string copy bytes | 32,253,981 | 28,057,132 | 13.0% |
+| Objects reclaimed by final full GC | 59,300 | 498 | 99.2% |
+| Generated C++ and header bytes | 1,233,985 | 1,150,740 | 6.7% |
+
+The final collection has less work because reference counting releases
+more objects as locals go out of scope. Releases between the completion
+message and runtime cleanup rose from 77,577 to 197,280. AST construction
+still makes 1,617,284 retains and C++ generation makes 4,210,669.
+
+#### Release timings
+
+Wall medians across 15 measured runs per configuration after one warm-up
+include startup and teardown. Each translation used a fresh directory and
+excluded C++ compilation. Lua 5.4 and updated LuaX produced identical
+files within each output mode.
+
+| Output | Previous LuaX | Updated LuaX | Lua 5.4 | Updated peak RSS | Lua peak RSS |
+|---|---:|---:|---:|---:|---:|
+| Raw | 165.32 ms | 153.04 ms | 152.92 ms | 38.4 MiB | 25.2 MiB |
+| Formatted | 181.29 ms | 169.10 ms | 182.69 ms | 40.6 MiB | 27.0 MiB |
+
+Raw output was effectively tied. A separate 13-run stage profile put
+LuaX at 153.19 ms versus 154.10 ms for Lua 5.4, with LuaX ahead in nine
+pairs. LuaX still spent more CPU time building the AST (30.41 versus
+22.83 ms) and emitting C++ (88.85 versus 80.80 ms). Tokenization took
+9.31 versus 25.56 ms. The wall interval after the completion message
+was 8.38 versus 6.26 ms.
+
+The standalone `benchmarks/recursive_calls.lua` results use 11 measured
+runs per engine after one warm-up, alternating order and matching numeric
+checksums. Times are median CPU milliseconds.
+
+| Workload | Iterations | Previous LuaX | Updated LuaX | Lua 5.4 |
+|---|---:|---:|---:|---:|
+| Mixed type checks | 1,500,000 | 84.321 | 36.094 | 38.410 |
+| Binary tree recursion | 25,000 | 10.668 | 10.468 | 20.883 |
+| Recursive walk with captured table and final GC | 70,000 | 41.544 | 5.579 | 11.583 |
+
+The five standard runtime workloads used byte-identical application
+executables with their respective shared libraries. The geometric mean
+of updated/previous CPU times was 1.011 in 11 runs and 1.003 in a
+25-run repeat. The largest repeat regression was tables at +1.49%.
+The separate seven-run regression gate passed, with matching checksums
+and all 11 workloads ahead of Lua 5.4 by 1.11× to 7.07×.
+
+### Generic iteration and nested helpers, 2026-12-28
+
+The baseline here is the saved build with direct recursion and cached
+type names from the preceding section. Both compilers processed the same
+updated Lua sources. Each used its own generated code, headers and shared
+library. The diagnostic builds counted operations separately from the
+release builds used for timing.
+
+Three sources of repeated reference counting stood out in the raw trace.
+
+- Generic loops rebuilt the argument array on every iteration, then
+  copied each result into the body. Generated loops now keep the state and
+  control in the argument array, move out results and keep control separate
+  from the first loop variable. The runtime borrows the key for `next` and
+  writes the pair into inline result storage. It also follows sparse integer
+  keys in the hash part instead of restarting iteration at the first hash key.
+- Nested functions called simple local helpers through the variadic
+  adapter. For example, the parser called `peek` about 119,000 times.
+  Eligible calls now use the fixed-arity entry point. Expanding calls can
+  still use the adapter, and both paths share the captured environment.
+- A nested local helper allocated a closure environment on each visit to
+  `collect_captured_names`. The generator now borrows bindings on the stack
+  for synchronous local helpers when all uses are direct calls within
+  the enclosing scope. Escaping functions retain owning environments.
+
+| One fresh raw run | Previous LuaX | Updated LuaX | Reduction |
+|---|---:|---:|---:|
+| Retains | 6,401,388 | 5,508,538 | 13.9% |
+| Releases | 6,401,357 | 5,508,507 | 13.9% |
+| AST construction retains | 1,617,486 | 1,432,890 | 11.4% |
+| C++ generation retains | 4,212,225 | 3,522,112 | 16.4% |
+| C++ generation closure environments | 37,457 | 30 | 99.9% |
+| All pool requests | 505,295 | 466,208 | 7.7% |
+| Generated C++ and headers in bytes | 1,150,758 | 1,108,119 | 3.7% |
+
+The reduction was 892,850 retains and 892,850 releases. Both versions
+collected 526 objects by cycle detection across the entire run. The
+remaining references still include owning stores into tables and results.
+
+The fixed-arity `peek` still accounts for 357,702 AST retains. The three
+sites are the boxed parameter copy (119,239), the intermediate array
+read (119,239) and the returned token (119,224). Any further borrowing
+needs to keep values alive if an indexing metamethod replaces a table
+slot. In C++ generation, 2,030,745 retains shared the same out-of-line
+`LuaValue` copy constructor in this trace. The immediate return address
+does not distinguish its callers.
+
+#### Release results
+
+Both compilers and Lua 5.4.6 translated the current tree with `-t` into
+fresh directories. Each measurement includes startup and exit and excludes
+C++ compilation. The wall times below are medians of 15 runs after one
+warm-up, with alternating order. Updated LuaX and Lua 5.4 generated
+byte-identical files in both modes.
+
+| Output | Previous LuaX | Updated LuaX | Lua 5.4 | Updated peak RSS | Lua peak RSS |
+|---|---:|---:|---:|---:|---:|
+| Raw | 154.05 ms | 149.44 ms | 152.03 ms | 38.2 MiB | 25.2 MiB |
+| Formatted | 167.72 ms | 162.80 ms | 179.13 ms | 40.2 MiB | 26.9 MiB |
+
+The new `benchmarks/iterator_calls.lua` workloads use 11 alternating runs
+after one warm-up. The table reports median CPU milliseconds, excluding
+startup and compilation. All three engines produced matching checksums.
+
+| Workload | Iterations | Previous LuaX | Updated LuaX | Lua 5.4 |
+|---|---:|---:|---:|---:|
+| Pairs over 32 fields | 50,000 | 44.709 | 32.595 | 35.057 |
+| Custom iterator over 32 keys | 30,000 | 46.185 | 43.731 | 30.221 |
+| Nested caller, 32 lookups per pass | 60,000 | 69.175 | 68.759 | 62.704 |
+| Direct helper with two captures | 350,000 | 15.961 | 5.817 | 37.048 |
+
+The largest gains were 63.6% less time for the captured helper and 27.1%
+less for `pairs`. The nested lookup workload changed by less than 1%.
+Lua 5.4 remained faster on that workload and the custom iterator.
+
+A separate 13-run `tooling/profile_self.py` comparison put LuaX ahead in
+10 raw pairs (149.31 versus 153.34 ms) and all 13 formatted pairs (164.83
+versus 180.62 ms). The raw margin was small. Native tokenization took
+9.74 versus 25.61 ms of CPU time, but AST construction took 30.20 versus
+22.61 ms and C++ generation took 84.44 versus 80.94 ms. The median wall
+interval after the completion message was 8.86 versus 5.95 ms.
+
+The five standard runtime groups used byte-identical application binaries
+with their respective shared libraries. The geometric mean of the
+updated/previous times was 1.0068 in 11 alternating runs and 1.0053 in
+a 25-run repeat. Metatables took 2.57% longer on the repeat. The other
+four groups changed by less than 0.2% each. The separate seven-run
+regression gate passed, and the 11 standard and modernization groups
+ran 1.13× to 7.23× as fast as Lua 5.4 with matching checksums.

@@ -1405,6 +1405,7 @@ inline LuaValue lua_call0(const LuaValue& callable) {
 	return lua_call0(callable, guard.buf);
 }
 
+void lua_builtin_type(const LuaValue* args, size_t n_args, LuaValueVector& out);
 LuaValue lua_call1_slow(const LuaValue& callable, const LuaValue& a1);
 
 LUAX_FORCE_INLINE LuaValue lua_call1(const LuaValue& callable, const LuaValue& a1) {

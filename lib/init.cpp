@@ -49,11 +49,6 @@ void lua_getmetatable(const LuaValue* args, size_t n_args, LuaValueVector& out) 
 	out.assign({LuaValue()});
 }
 
-void lua_type(const LuaValue* args, size_t n_args, LuaValueVector& out) {
-	if (n_args == 0) [[unlikely]] out.assign({LuaValue(std::string_view("no value"))});
-	else out.assign({get_lua_type_name(args[0])});
-}
-
 void lua_tostring(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 	if (n_args == 0) [[unlikely]] out.assign({LuaValue(std::string_view(""))});
 	else out.assign({to_cpp_string(args[0])});
@@ -107,7 +102,7 @@ static LuaObject* create_initial_global() {
 	
 	globals->set("setmetatable", LUA_C_FUNC(lua_setmetatable));
 	globals->set("getmetatable", LUA_C_FUNC(lua_getmetatable));
-	globals->set("type", LUA_C_FUNC(lua_type));
+	globals->set("type", LUA_C_FUNC(lua_builtin_type));
 	globals->set("tostring", LUA_C_FUNC(lua_tostring));
 	globals->set("error", LUA_C_FUNC(lua_error));
 	globals->set("pcall", LUA_C_FUNC(lua_pcall));

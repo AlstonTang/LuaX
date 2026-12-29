@@ -607,6 +607,13 @@ local function only_local_calls(node, name, inside_function)
 	return true
 end
 
+local function only_called_in_scope(statements, index, name)
+	for i = index + 1, #statements do
+		if not only_local_calls(statements[i], name, false) then return false end
+	end
+	return true
+end
+
 local function local_function_expression(statements, index)
 	local statement = statements[index]
 	if statement[1] ~= "local_declaration" then return false end
@@ -619,10 +626,7 @@ local function local_function_expression(statements, index)
 			(expression[1] == "function_declaration" and not expression[3])) then
 		return false
 	end
-	for i = index + 1, #statements do
-		if not only_local_calls(statements[i], variables[1][3], false) then return false end
-	end
-	return true
+	return only_called_in_scope(statements, index, variables[1][3])
 end
 
 local function translate_statement_list(ctx, node, depth, separator, parts)
@@ -631,6 +635,15 @@ local function translate_statement_list(ctx, node, depth, separator, parts)
 		local opts
 		if not ctx.async_mode and local_function_expression(statements, i) then
 			opts = { direct_function_expression = true }
+		elseif not ctx.async_mode and statement[1] == "function_declaration" then
+			local meta = statement:meta()
+			local name = statement[3]
+			if meta.direct_recursion_candidate and only_called_in_scope(statements, i, name) then
+				opts = { direct_recursion = true }
+			elseif depth > 0 and meta.is_local and not meta.resumable and
+				ctx.non_escaping_functions[name] and only_called_in_scope(statements, i, name) then
+				opts = { stack_capture = true }
+			end
 		end
 		parts[#parts + 1] = translate_node(ctx, statement, depth + 1, opts)
 		if separator then parts[#parts + 1] = separator end
@@ -1580,15 +1593,17 @@ register_handler("call_expression", function(ctx, node, depth, opts)
 				return temp_var, result_type
 			end
 		else
-			-- Use the variadic lambda directly
+			-- A recursive lambda receives itself by reference as its first argument.
+			local invoke = translated_func_access .. "("
+			if direct_callable_info.recursive then invoke = invoke .. translated_func_access .. ", " end
 			if is_vector then
-				ctx:add_statement(translated_func_access .. "(" .. args_code .. ".data(), " .. args_code .. ".size(), " .. ctx:use_ret_buf() .. ");\n")
+				ctx:add_statement(invoke .. args_code .. ".data(), " .. args_code .. ".size(), " .. ctx:use_ret_buf() .. ");\n")
 			elseif args_code == "" then
-				ctx:add_statement(translated_func_access .. "(nullptr, 0, " .. ctx:use_ret_buf() .. ");\n")
+				ctx:add_statement(invoke .. "nullptr, 0, " .. ctx:use_ret_buf() .. ");\n")
 			else
 				local args_arr = "args_" .. ctx:get_unique_id()
 				ctx:add_statement("const LuaValue " .. args_arr .. "[] = {" .. args_code .. "};\n")
-				ctx:add_statement(translated_func_access .. "(" .. args_arr .. ", " .. num_args .. ", " .. ctx:use_ret_buf() .. ");\n")
+				ctx:add_statement(invoke .. args_arr .. ", " .. num_args .. ", " .. ctx:use_ret_buf() .. ");\n")
 			end
 			
 			if opts.discard then
@@ -2222,7 +2237,7 @@ local function copy_declaration_info(info)
 	return copy
 end
 
-local function translate_function_body(ctx, node, depth, native_signature, stack_capture, packed_return)
+local function translate_function_body(ctx, node, depth, native_signature, stack_capture, packed_return, recursive_name)
 	local params_node = node[5][1]
 	local body_node = node[5][2]
 	local is_resumable = node:meta().resumable and not stack_capture
@@ -2235,6 +2250,7 @@ local function translate_function_body(ctx, node, depth, native_signature, stack
 	for _, param_node in ipairs(params_node[5] or empty_table) do
 		if param_node[1] == "identifier" then shadowed[param_node[3]] = true end
 	end
+	if recursive_name then shadowed[node[3]] = true end
 	collect_captured_names(body_node, outer_scope, captured, shadowed)
 	local captured_names = {}
 	for name in pairs(captured) do captured_names[#captured_names + 1] = name end
@@ -2259,13 +2275,16 @@ local function translate_function_body(ctx, node, depth, native_signature, stack
 			local initial = cpp_name
 			if declaration.is_direct_callable then
 				direct_capture_names[#direct_capture_names + 1] = cpp_name
-				-- A nested closure can be emitted while the fixed-arity companion of
-				-- an outer direct callable is still being defined. Capture the already
-				-- available variadic entry point and deliberately use that adapter in
-				-- the nested body; the outer scope retains its specialized fast path.
+				-- Both entry points are defined before a non-recursive direct
+				-- local enters scope. Keep the adapter for expanding calls and
+				-- share the same environment owner for both captured lambdas.
 				local mapped = copy_declaration_info(declaration)
-				mapped.has_specialized = false
-				mapped.specialized_name = nil
+				if declaration.has_specialized and declaration.simple_returns then
+					direct_capture_names[#direct_capture_names + 1] = declaration.specialized_name
+				else
+					mapped.has_specialized = false
+					mapped.specialized_name = nil
+				end
 				if declaration.environment_owner then
 					initializers[#initializers + 1] = declaration.environment_owner
 					mapped.environment_owner = capture_access(environment_index)
@@ -2282,12 +2301,6 @@ local function translate_function_body(ctx, node, depth, native_signature, stack
 				closure_scope[name] = mapped
 				environment_index = environment_index + 1
 			else
-				-- A direct-only closure cannot outlive its enclosing scope. Borrow
-				-- boxed locals to avoid a retain/release and cycle candidate.
-				if stack_capture and declaration.cpp_type == "LuaValue" and
-					cpp_name == sanitize_cpp_identifier(name) then
-					initial = "std::ref(" .. cpp_name .. ")"
-				end
 				initializers[#initializers + 1] = initial
 				local mapped = copy_declaration_info(declaration)
 				local access = capture_access(environment_index)
@@ -2297,7 +2310,9 @@ local function translate_function_body(ctx, node, depth, native_signature, stack
 			end
 		end
 		if #initializers > 0 and stack_capture then
-			ctx:add_statement("auto " .. environment_name .. " = std::make_tuple(" ..
+			-- These calls cannot outlive their enclosing scope. The bindings
+			-- and any transitive closure owners remain live until the last call.
+			ctx:add_statement("auto " .. environment_name .. " = std::tie(" ..
 				table.concat(initializers, ", ") .. ");\n")
 			environment_owner_name = nil
 		elseif #initializers > 0 then
@@ -2310,6 +2325,9 @@ local function translate_function_body(ctx, node, depth, native_signature, stack
 		end
 	end
 
+	if recursive_name then
+		closure_scope[node[3]] = { is_direct_callable = true, recursive = true, cpp_name = recursive_name }
+	end
 	ctx:restore_scope(closure_scope)
 	ctx:capture_start()
 	
@@ -2392,6 +2410,10 @@ local function translate_function_body(ctx, node, depth, native_signature, stack
 	if is_resumable then
 		buffer_decl = "    LuaSmallResults out_result; LuaSmallResults _func_ret_buf; LuaSmallResults _frame_snapshot;\n" ..
 			"    auto& _task_promise = co_await LuaTask::register_roots(_owned_args, out_result, _func_ret_buf, _frame_snapshot);\n"
+	elseif recursive_name then
+		-- Each recursive call needs independent scratch space. A local buffer
+		-- avoids a thread-local lookup and deque access at every level.
+		buffer_decl = ctx.uses_ret_buf and "    LuaSmallResults _func_ret_buf;\n" or ""
 	else
 		buffer_decl = ctx.uses_ret_buf and
 			"    LuaRetBufGuard _ret_buf_guard; LuaValueVector& _func_ret_buf = _ret_buf_guard.buf;\n" or ""
@@ -2411,7 +2433,8 @@ local function translate_function_body(ctx, node, depth, native_signature, stack
 		lambda_signature = "(LuaCallContext& _call_context, LuaSmallResults _owned_args) mutable -> LuaTask {\n" ..
 			"    const LuaValue* args = _owned_args.data(); size_t n_args = _owned_args.size();\n"
 	else
-		lambda_signature = "(const LuaValue* args, size_t n_args, LuaValueVector& out_result) mutable -> void {\n"
+		local self_arg = recursive_name and ("auto& " .. recursive_name .. ", ") or ""
+		lambda_signature = "(" .. self_arg .. "const LuaValue* args, size_t n_args, LuaValueVector& out_result) mutable -> void {\n"
 	end
 	local var_lambda = capture_clause .. lambda_signature .. buffer_decl .. params_extraction ..
 		(is_resumable and params_root_guards or "") .. combined_body
@@ -2458,7 +2481,7 @@ local function translate_function_body(ctx, node, depth, native_signature, stack
 	end
 	
 	local spec_lambda = nil
-	if arity <= 3 and not has_vararg then
+	if not recursive_name and arity <= 3 and not has_vararg then
 		local spec_saved_scope = {}
 		for k, v in pairs(saved_scope) do
 			spec_saved_scope[k] = v
@@ -2579,7 +2602,7 @@ function TranslatorContext:emit_direct_local_function(node, depth, name, native_
 	return result
 end
 
-register_handler("function_declaration", function(ctx, node, depth)
+register_handler("function_declaration", function(ctx, node, depth, opts)
 	local ptr_name = nil
 	local func_name = node[3]
 	local is_local = node:meta().is_local
@@ -2588,11 +2611,20 @@ register_handler("function_declaration", function(ctx, node, depth)
 	-- attempted suspension is already a C-boundary error; the generated async
 	-- body still materializes a LuaCallable and reaches it through co_await.
 	local is_non_escaping = is_local and func_name and not ctx.async_mode and
-		not node:meta().requires_async_callable and
+		not node:meta().requires_async_callable and not node:meta().references_self and
 		ctx.non_escaping_functions and ctx.non_escaping_functions[func_name]
 	if is_non_escaping then
 		local native_signature = ctx.function_signatures and ctx.function_signatures[func_name]
-		return ctx:emit_direct_local_function(node, depth, func_name, native_signature)
+		return ctx:emit_direct_local_function(node, depth, func_name, native_signature, opts.stack_capture)
+	end
+
+	if opts and opts.direct_recursion then
+		local cpp_name = sanitize_cpp_identifier(func_name) .. "_recursive_" .. ctx:get_unique_id()
+		local lambda = translate_function_body(ctx, node, depth, nil, true, nil, cpp_name)
+		local info = { is_direct_callable = true, recursive = true }
+		ctx:declare_variable(func_name, info)
+		info.cpp_name = cpp_name
+		return ctx:flush_statements() .. "auto " .. cpp_name .. " = " .. lambda .. ";\n"
 	end
 
 	-- Materialized locals need a cell for references to themselves.
@@ -2931,15 +2963,13 @@ register_handler("for_generic_statement", function(ctx, node, depth)
 	end
 	
 	local iter_func_var = "iter_func_" .. ctx:get_unique_id()
-	local iter_state_var = "iter_state_" .. ctx:get_unique_id()
-	local iter_value_var = "iter_value_" .. ctx:get_unique_id()
+	local iter_args_var = "iter_args_" .. ctx:get_unique_id()
 	local results_var = "iter_results_" .. ctx:get_unique_id()
 	local current_vals_var = "current_values_" .. ctx:get_unique_id()
 	
 	local parts = { prev_stmts, "{\n" }
 	
 	local is_ipairs = false
-	local is_pairs = false
 	local table_to_iter = nil
 
 	if #(expr_list_node[5] or empty_table) == 1 then
@@ -2985,7 +3015,7 @@ register_handler("for_generic_statement", function(ctx, node, depth)
 		local iterator_call_buf = translate_node(ctx, expr_list_node[5][1], depth + 1, { multiret = true })
 		local stmts = ctx:flush_statements()
 		table.insert(parts, stmts)
-		table.insert(parts, "const LuaValueVector& " .. results_var .. " = " .. iterator_call_buf .. ";\n")
+		table.insert(parts, "auto&& " .. results_var .. " = " .. iterator_call_buf .. ";\n")
 	else
 		local iterator_values_code = translate_node(ctx, expr_list_node, depth + 1)
 		local stmts = ctx:flush_statements()
@@ -2995,30 +3025,27 @@ register_handler("for_generic_statement", function(ctx, node, depth)
 
 	declare_loop_variables()
 	
-	table.insert(parts, "LuaValue " .. iter_func_var .. " = (" .. results_var .. ".size() > 0) ? " .. results_var .. "[0] : LuaValue(std::monostate{});\n")
-	table.insert(parts, "LuaValue " .. iter_state_var .. " = (" .. results_var .. ".size() > 1) ? " .. results_var .. "[1] : LuaValue(std::monostate{});\n")
-	table.insert(parts, "LuaValue " .. iter_value_var .. " = (" .. results_var .. ".size() > 2) ? " .. results_var .. "[2] : LuaValue(std::monostate{});\n")
-	
+	-- Keep state and control in the actual argument array across calls.
+	-- The body may reassign its first loop variable, so control owns a copy.
+	table.insert(parts, "LuaValue " .. iter_func_var .. " = get_return_value(" .. results_var .. ", 0);\n")
+	table.insert(parts, "LuaValue " .. iter_args_var .. "[2] = {get_return_value(" ..
+		results_var .. ", 1), get_return_value(" .. results_var .. ", 2)};\n")
+	if ctx.async_mode then
+		-- The iterator no longer lives in the registered scratch results.
+		table.insert(parts, ctx:frame_root_value_guard_code(iter_func_var))
+		table.insert(parts, ctx:frame_root_value_guard_code(iter_args_var .. "[0]"))
+		table.insert(parts, ctx:frame_root_value_guard_code(iter_args_var .. "[1]"))
+	end
 	table.insert(parts, "LuaValueVector " .. current_vals_var .. ";\n")
-	table.insert(parts, current_vals_var .. ".reserve(3);\n")
-	
 	table.insert(parts, "while (true) {\n")
-	table.insert(parts, "    LuaValue args_obj[2] = {" .. iter_state_var .. ", " .. iter_value_var .. "};\n")
-	
-	table.insert(parts, "    call_lua_value(" .. iter_func_var .. ", args_obj, 2, " .. current_vals_var .. ");\n")
-	
-	table.insert(parts, "    if (" .. current_vals_var .. ".empty() || (" .. current_vals_var .. "[0]).is_nil()) {\n")
-	table.insert(parts, "        break;\n")
-	table.insert(parts, "    }\n")
-	
+	table.insert(parts, "    call_lua_value(" .. iter_func_var .. ", " .. iter_args_var .. ", 2, " .. current_vals_var .. ");\n")
+	table.insert(parts, "    if (" .. current_vals_var .. ".empty() || " .. current_vals_var .. "[0].is_nil()) break;\n")
+	table.insert(parts, "    " .. iter_args_var .. "[1] = " .. current_vals_var .. "[0];\n")
 	for i, var_cpp_name in ipairs(loop_vars) do
-		table.insert(parts, "    LuaValue " .. var_cpp_name .. " = (" .. 
-				current_vals_var .. ".size() > " .. (i - 1) .. ") ? " .. 
-				current_vals_var .. "[" .. (i - 1) .. "] : LuaValue(std::monostate{});\n")
+		table.insert(parts, "    LuaValue " .. var_cpp_name .. " = get_return_value(" ..
+			current_vals_var .. ", " .. (i - 1) .. ");\n")
 		table.insert(parts, "    " .. ctx:frame_root_guard_code(loop_var_names[i]))
 	end
-	
-	table.insert(parts, "    " .. iter_value_var .. " = " .. loop_vars[1] .. ";\n")
 	table.insert(parts, translate_node(ctx, body_node, depth + 1, { no_braces = true }))
 	table.insert(parts, "\n}}\n")
 	ctx:restore_scope(saved_scope)
@@ -3572,7 +3599,17 @@ local function analyze_overrides(ast, ctx)
 		-- Escape: function_declaration tracks local functions
 		if tag == "function_declaration" then
 			if node[6] and node[6].is_local and node[3] then
-				local_functions[node[3]] = node
+				local name = node[3]
+				local_functions[name] = node
+				-- Recursion is specific to this declaration. Separate scopes may
+				-- use the same name for recursive and nonrecursive functions.
+				local body = node[5][2]
+				if tree_contains_identifier(body, name) then
+					local meta = node:meta()
+					meta.references_self = true
+					meta.direct_recursion_candidate = not meta.resumable and
+						not meta.requires_async_callable and only_local_calls(body, name, false)
+				end
 			end
 		end
 
@@ -3633,12 +3670,9 @@ local function analyze_overrides(ast, ctx)
 	-- Build non_escaping_functions: local functions that don't escape and aren't self-recursive
 	local non_escaping_functions = {}
 	for name, func_node in pairs(local_functions) do
-		if not escaping_functions[name] and not reassigned_vars[name] then
-			-- Check for self-recursion: does the function body reference its own name?
-			local body_node = func_node[5] and func_node[5][2]
-			if body_node and not tree_contains_identifier(body_node, name) then
-				non_escaping_functions[name] = true
-			end
+		if not escaping_functions[name] and not reassigned_vars[name] and
+			not func_node:meta().references_self then
+			non_escaping_functions[name] = true
 		end
 	end
 

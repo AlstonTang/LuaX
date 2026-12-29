@@ -32,6 +32,21 @@ int main() {
 	assert(lua_equals(LuaValue(false), false));
 	assert(!lua_equals(LuaValue(false), 0LL));
 
+	// Both entry points return the same interned name. Userdata and tables
+	// share a tag, so checking the tag alone would give the wrong answer.
+	{
+		const LuaValue callable = LUA_C_FUNC(lua_builtin_type);
+		const LuaValue userdata = new LuaUserdata();
+		const LuaValue table = LuaObject::create();
+		const LuaValue expected("userdata");
+		LuaValueVector results;
+		lua_builtin_type(&userdata, 1, results);
+		assert(results.size() == 1 && results[0].raw_data() == expected.raw_data());
+		assert(lua_call1(callable, userdata).raw_data() == expected.raw_data());
+		assert(lua_call1(callable, table).raw_data() == LuaValue("table").raw_data());
+	}
+	assert_full_collection(baseline);
+
 	// Replacing the only owner with a value from one of its own slots
 	// must extract the value before destroying the table and its storage.
 	{

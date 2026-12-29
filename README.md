@@ -4,8 +4,26 @@ LuaX is a transpiler that converts Lua 5.4 source code into C++20, allowing you 
 * It is also an experiment in vibe-coding. The vast majority of the code is written *solely* by AI.
 
 ## Milestones
-- M1: Self-compilation achieves identical, if not faster, performance running natively than interpreted (see [profile.md](./profile.md))
-	- Note that the advantages aren't currently significant, but we plan to close the performance gap further.
+
+### M1 achieved · December 28, 2026
+
+**Compiled LuaX translated its own source faster than Lua 5.4.6 in both
+output modes.** Both engines produced byte-identical files within each mode.
+
+| Self-transpilation | Compiled LuaX | Lua 5.4.6 | Time saved |
+|---|---:|---:|---:|
+| Raw C++ (`-t -r`) | **149.44 ms** | 152.03 ms | 1.7% |
+| Formatted C++ (`-t`) | **162.80 ms** | 179.13 ms | 9.1% |
+
+These are median wall times over 15 runs on an AMD Ryzen 9 8940HX running
+Ubuntu 24.04. Timing covers startup through process exit, including file
+writes. C++ compilation is excluded. The raw lead was small. In a separate check, LuaX finished
+first in 10 of 13 raw runs and all 13 formatted runs.
+
+The latest changes to generic loops and nested function calls eliminated
+892,850 retain/release pairs per raw run. These optimizations apply to
+compiled Lua programs generally. See the [performance record](profile.md#generic-iteration-and-nested-helpers-2026-12-28)
+or [run the comparison](benchmarks/README.md#self-transpilation).
 
 ## Features
 
@@ -79,6 +97,7 @@ This command will:
 *   `-b, --build-dir`: Specify where intermediate files are stored (default is `build`).
 *   `-k, --keep`: Preserve the generated C++ code after compilation.
 *   `-t, --translate-only`: Generate C++ source files but skip the compilation/binary step.
+*   `-r, --raw` skips formatting the generated C++ files.
 *   `-O, --opt-level <0|2|3>`: Select the generated C++ optimization level (default is `3`).
 *   `--lto`: Enable link-time optimization for the generated target.
 *   `--native`: Enable architecture-specific tuning with `-march=native`.
@@ -129,7 +148,10 @@ LuaX works by traversing the Lua AST (Abstract Syntax Tree) and generating equiv
     allocation-threshold driven, with `collectgarbage("collect")` available for
     a full pass. It is deliberately a hybrid collector rather than a complete
     tracing-GC replacement.
-*   **Speed**: Mostly faster depending on what you are trying to do, but there may be some edge cases where the transpiler/runtime just don't handle it well.
+*   **Performance varies by workload.** Lua 5.4 was faster on the
+    [custom iterator and nested lookup benchmarks](benchmarks/README.md#generic-iteration-and-nested-helpers).
+    Raw self-transpilation also used more peak memory with LuaX (38.2 MiB
+    versus 25.2 MiB with Lua 5.4).
 
 ### Build System Philosophy
 

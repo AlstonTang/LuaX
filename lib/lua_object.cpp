@@ -1455,20 +1455,40 @@ std::string to_cpp_string(const LuaValueVector& value) {
 	return value.empty() ? "nil" : to_cpp_string(value[0]);
 }
 
+namespace {
+
+// Indexed by LuaTypeIndex, with one extra entry for userdata boxed as an object.
+constexpr std::string_view type_names[] = {
+	"nil", "boolean", "number", "number", "string", "table",
+	"function", "thread", "function", "userdata"
+};
+static_assert(std::size(type_names) == INDEX_CFUNCTION + 2);
+
+size_t type_name_index(const LuaValue& value) {
+	const auto tag = value.index();
+	if (tag == INDEX_OBJECT && value.get<LuaObject*>()->is_userdata())
+		return std::size(type_names) - 1;
+	return tag;
+}
+
+const LuaValue& type_value(const LuaValue& value) {
+	static const auto names = [] {
+		std::array<LuaValue, std::size(type_names)> result;
+		for (size_t i = 0; i < result.size(); ++i) result[i] = type_names[i];
+		return result;
+	}();
+	return names[type_name_index(value)];
+}
+
+} // namespace
+
 std::string get_lua_type_name(const LuaValue& val) {
-	switch (val.index()) {
-		case INDEX_NIL: return "nil";
-		case INDEX_BOOLEAN: return "boolean";
-		case INDEX_DOUBLE:
-		case INDEX_INTEGER: return "number";
-		case INDEX_STRING: return "string";
-		case INDEX_OBJECT:
-			return val.get<LuaObject*>()->is_userdata() ? "userdata" : "table";
-		case INDEX_FUNCTION: return "function";
-		case INDEX_CFUNCTION: return "function";
-		case INDEX_COROUTINE: return "thread";
-		default: return "userdata";
-	}
+	return std::string(type_names[type_name_index(val)]);
+}
+
+void lua_builtin_type(const LuaValue* args, size_t n_args, LuaValueVector& out) {
+	if (n_args == 0) [[unlikely]] out.assign_one(LuaValue("no value"));
+	else out.assign_one(type_value(args[0]));
 }
 
 void print_value(const LuaValue& value) {
@@ -1811,43 +1831,26 @@ void lua_select(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 void lua_next(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 	if (n_args < 1) [[unlikely]] throw std::runtime_error("table expected");
 	auto table = args[0].get<LuaObject*>();
-	LuaValue key = (n_args > 1) ? args[1] : LuaValue();
+	const LuaValue nil;
+	const LuaValue& key = n_args > 1 ? args[1] : nil;
 
-	// 1. Array Part
-	long long k_int;
-	bool key_is_nil = key.index() == INDEX_NIL;
-	bool key_is_int = false;
-	switch (key.index()) {
-		case INDEX_INTEGER:
-			k_int = key.get<long long>();
-			key_is_int = true;
-			break;
-		case INDEX_DOUBLE:
-			key_is_int = is_integer_key(key.get<double>(), k_int);
-			break;
-		default:
-			break;
-	}
-
-	if (key_is_nil) {
-		size_t arr_size = table->array_part.size();
-		for (size_t i = 0; i < arr_size; ++i) {
-			if (table->array_part[i].index() != INDEX_NIL) {
-				out.assign({(long long)(i + 1), table->array_part[i]});
+	// A sparse integer key can also live in the hash part.
+	const auto size = table->array_part.size();
+	const auto* slot = find_array_slot(*table, key);
+	const bool start_hash = key.is_nil() || slot;
+	if (start_hash) {
+		const size_t first = slot ? (slot - table->array_part.begin()) + 1 : 0;
+		for (size_t i = first; i < size; ++i) {
+			const auto& value = table->array_part[i];
+			if (!value.is_nil()) {
+				out.assign_inline({static_cast<long long>(i + 1), value});
 				return;
 			}
 		}
-	} else if (key_is_int) {
-		size_t arr_size = table->array_part.size();
-		if (k_int >= 1 && k_int <= (long long)arr_size) {
-			for (size_t i = (size_t)k_int; i < arr_size; ++i) {
-				if (table->array_part[i].index() != INDEX_NIL) {
-					out.assign({(long long)(i + 1), table->array_part[i]});
-					return;
-				}
-			}
+		if (!table->properties && table->small_props.size() == 0) {
+			out.clear();
+			return;
 		}
-		key_is_nil = true; // Move to hash part
 	}
 
 	// 2. Hash Part - Upgrade to full map if using next() for simplicity of traversal
@@ -1859,14 +1862,17 @@ void lua_next(const LuaValue* args, size_t n_args, LuaValueVector& out) {
 	}
 
 	auto it = table->properties->begin();
-	if (!key_is_nil) {
+	if (!start_hash) {
 		it = table->properties->find(key);
 		if (it != table->properties->end()) ++it;
-		else throw std::runtime_error("invalid key to 'next'");
+		else if (key.index() == INDEX_INTEGER && key.get<long long>() > 0) {
+			// Clearing the last array entry can shrink the array during iteration.
+			it = table->properties->begin();
+		} else throw std::runtime_error("invalid key to 'next'");
 	}
 
 	if (it != table->properties->end()) {
-		out.assign({it->first, it->second});
+		out.assign_inline({it->first, it->second});
 	} else {
 		out.clear();
 	}
@@ -2194,6 +2200,9 @@ LuaValue LuaCallable::call0(LuaValueVector& out) {
 }
 
 LuaValue lua_call1_slow(const LuaValue& callable, const LuaValue& a1) {
+	// Test the resolved function so aliases work and overrides still dispatch.
+	if (callable.raw_data() == LuaValue(LUA_C_FUNC(lua_builtin_type)).raw_data())
+		return type_value(a1);
 	LuaRetBufGuard guard;
 	return lua_call1(callable, guard.buf, a1);
 }

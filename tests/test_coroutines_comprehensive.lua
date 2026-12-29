@@ -104,4 +104,22 @@ assert_equal(r_nest, "inner_yield", "Outer yielded inner's value")
 s_nest, r_nest = coroutine.resume(co_outer)
 assert_equal(r_nest, "inner_done", "Outer returned inner's result")
 
+-- A suspended generic loop must keep its hidden iterator state alive.
+local co_pairs = coroutine.create(function()
+    local total = 0
+    for key, value in pairs({a = 11, b = 12}) do
+        total = total + value
+        coroutine.yield(value)
+    end
+    return total
+end)
+local ok_first, first = coroutine.resume(co_pairs)
+collectgarbage("collect")
+local ok_second, second = coroutine.resume(co_pairs)
+collectgarbage("collect")
+local ok_total, total = coroutine.resume(co_pairs)
+assert_true(ok_first and ok_second and ok_total, "Generic loop resumed")
+assert_equal(first + second, 23, "Generic loop yielded both values")
+assert_equal(total, 23, "Generic loop completed after collection")
+
 print("\nAll Comprehensive Coroutine Tests Passed!")

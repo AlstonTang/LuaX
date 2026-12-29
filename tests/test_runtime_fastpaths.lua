@@ -2,6 +2,134 @@ local function check(value, message)
     assert(value, message)
 end
 
+-- Recursive locals can use a stack lambda only when every reference is a call.
+local visit_log = {}
+local function visit_tree(n, total)
+    visit_log[#visit_log + 1] = n
+    if n == 0 then return total, #visit_log end
+    return visit_tree(n - 1, total + n)
+end
+local sum, visits = visit_tree(5, 0)
+check(sum == 15 and visits == 6 and visit_log[6] == 0, "direct recursive multireturn")
+
+local function recursive_scope()
+    local function visit(n)
+        if n == 0 then return 0 end
+        return visit(n - 1) + 1
+    end
+    return visit(4)
+end
+local function other_scope()
+    local function visit(n) return n + 1 end
+    return visit(4)
+end
+check(recursive_scope() == 4 and other_scope() == 5, "same local name in different scopes")
+
+local function count_down(n, ...)
+    if n == 0 then return ... end
+    return count_down(n - 1, ...)
+end
+local first_vararg, second_vararg, third_vararg = count_down(3, "a", nil, "c")
+check(first_vararg == "a" and second_vararg == nil and third_vararg == "c", "recursive varargs")
+
+local function make_recursive(base)
+    local function recurse(n)
+        if n == 0 then return base end
+        return recurse(n - 1) + 1
+    end
+    return recurse
+end
+local escaped_recurse = make_recursive(30)
+collectgarbage("collect")
+check(escaped_recurse(4) == 34, "returned recursive closure")
+
+local function make_nested(base)
+    local function step(n)
+        if n == 0 then return base end
+        return step(n - 1) + n
+    end
+    return function(n) return step(n) end
+end
+local nested = make_nested(7)
+collectgarbage("collect")
+check(nested(3) == 13, "recursive call captured by returned closure")
+
+local original_type = type
+check(type(nil) == "nil" and type(false) == "boolean", "nil and boolean type names")
+check(type(1) == "number" and type(1.5) == "number", "numeric type names")
+check(type("") == "string" and type({}) == "table", "string and table type names")
+check(type(print) == "function" and type(escaped_recurse) == "function", "function type names")
+local function type_name(value) return type(value) end
+check(type_name({}) == "table", "type multireturn")
+_G.type = function(value) return "changed" end
+check(type(42) == "changed" and original_type(42) == "number", "type override and alias")
+_G.type = original_type
+
+-- The iterator state and control stay live independently of the body.
+local function check_iterators()
+    local function factory()
+        local function step(state, key)
+            if key == nil then return "start", state, "extra" end
+            if key == "start" then return "end", state end
+        end
+        return step, {17}, nil
+    end
+    local seen = 0
+    for key, state, extra in factory() do
+        seen = seen + 1
+        check(state[1] == 17 and seen <= 2, "iterator state")
+        if seen == 1 then
+            check(key == "start" and extra == "extra", "first iterator result")
+        else
+            check(key == "end" and extra == nil, "iterator nil padding")
+        end
+        key = "changed"
+        state = nil
+        collectgarbage("collect")
+    end
+    check(seen == 2, "separate iterator control")
+
+    local mixed = {10, 20}
+    mixed[301] = 30
+    mixed[-2] = 40
+    mixed.k = 50
+    local sum = 0
+    for k, v in pairs(mixed) do
+        sum = sum + v
+        check(sum <= 150, "sparse integer iteration terminates")
+    end
+    check(sum == 150, "mixed array and hash iteration")
+end
+
+check_iterators()
+
+-- A helper that stays in scope can borrow its enclosing bindings. A helper
+-- called from a returned function must keep the captured environment alive.
+local function check_captures()
+    local function update(row)
+        local function read(i) return row[i] end
+        local before = read(1)
+        row = {before + 1}
+        return read(1) + before
+    end
+    check(update({6}) == 13, "direct helper sees rebound parameter")
+
+    local function make_reader(row)
+        local function lookup(i, j) return row[i], row[j] end
+        return function(i)
+            local first = lookup(i)
+            local a, b, c = lookup(i, 2)
+            return first, a, b, c
+        end
+    end
+    local reader = make_reader({41, 42})
+    collectgarbage("collect")
+    local first, a, b, c = reader(1)
+    check(first == 41 and a == 41 and b == 42 and c == nil, "captured fixed and packed calls")
+end
+
+check_captures()
+
 -- Own slots remain cached across value changes, but not deletion/reinsertion.
 local t = { x = 1 }
 check(t.x == 1, "initial own field")

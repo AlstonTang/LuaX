@@ -5,6 +5,39 @@ modernization work packages. The baseline values were recorded on the platform
 documented in `runtime_baseline.json`; compare commits on the same machine, power
 profile, compiler, and build settings.
 
+## Self-transpilation
+
+On December 28, 2026, compiled LuaX reached [milestone M1](../README.md#milestones).
+It translated its own sources in less time than Lua 5.4.6 in both raw and
+formatted mode. The [performance record](../profile.md#generic-iteration-and-nested-helpers-2026-12-28)
+reports the 15-run comparison and a separate 13-run stage profile.
+
+To repeat the stage profile, run the following from the repository root
+on Linux with Python 3.9+, GNU `stdbuf` and the usual LuaX build tools.
+Install GNU `time` at `/usr/bin/time` to include peak memory use.
+The `lua5.4` command builds a fresh native compiler before timing starts.
+Leave other builds idle during profiling.
+
+```bash
+mkdir -p .luax-cache/tmp
+export TMPDIR="$PWD/.luax-cache/tmp"
+work=$(mktemp -d "$TMPDIR/self.XXXXXX")
+lua5.4 src/luax.lua -k src/luax.lua -b "$work/self" -o "$work/luax"
+python3 tooling/profile_self.py --luax "$work/luax" --warmups 2 --runs 13 > "$work/profile.json"
+grep -E '"(raw|formatted|lua|native|median_wall_ms)"' "$work/profile.json"
+```
+
+The profiler rotates engine and mode order, starts each translation in a
+fresh directory, and checks that both engines produce byte-identical files
+within each mode. Formatted runs use `-t`. Raw runs add `-r` to skip the
+C++ formatter. Compare `median_wall_ms` for the full process, including
+startup, writes and exit. Use `median_cpu_ms` to investigate individual
+stages. The profiler line-buffers output to measure the time from the
+completion message to exit, so its medians can differ from the 15-run
+wall-time comparison.
+
+## Runtime benchmarks
+
 The benchmark driver covers fixed/dynamic calls, tables, methods, metatables,
 mixed runtime work, coroutine creation, resume/yield round trips, nested
 coroutines, closures, multi-result calls, allocation-heavy work, maximum RSS,
@@ -195,5 +228,54 @@ for mode in counter scatter defaults nested; do
     if [ "$mode" = nested ]; then count=20000; fi
     "$work/numbers" "$count" "$mode"
     lua5.4 benchmarks/numeric_updates.lua "$count" "$mode"
+done
+```
+
+## Type checks and recursive calls
+
+`recursive_calls.lua` has three independent workloads. The `type` loop
+checks mixed array elements. The `tree` loop makes 63 calls per iteration
+without captures. The `walk` loop defines a recursive function that
+captures a fresh table on each iteration. It includes one final full
+collection in the timed interval to charge deferred cleanup to the loop.
+Each mode checks its result and prints the checksum and CPU seconds.
+
+```bash
+mkdir -p .luax-cache/tmp
+work=$(mktemp -d "$PWD/.luax-cache/tmp/recursive.XXXXXX")
+export TMPDIR="$work"
+./build/luax benchmarks/recursive_calls.lua -k -b "$work/build" -o "$work/calls"
+for mode in type tree walk; do
+    case "$mode" in
+        type) count=1500000 ;;
+        tree) count=25000 ;;
+        walk) count=70000 ;;
+    esac
+    "$work/calls" "$count" "$mode"
+    lua5.4 benchmarks/recursive_calls.lua "$count" "$mode"
+done
+```
+
+## Generic iteration and nested helpers
+
+`iterator_calls.lua` measures `pairs` on a 32-field table, a custom Lua
+iterator over 32 keys, a nested caller using a small lookup helper, and a
+local function capturing a row and a multiplier. All four modes verify
+the checksum after timing and print CPU seconds.
+
+```bash
+mkdir -p .luax-cache/tmp
+work=$(mktemp -d "$PWD/.luax-cache/tmp/iteration.XXXXXX")
+export TMPDIR="$work"
+./build/luax benchmarks/iterator_calls.lua -k -b "$work/build" -o "$work/iteration"
+for mode in pairs custom helper capture; do
+    case "$mode" in
+        pairs) count=50000 ;;
+        custom) count=30000 ;;
+        helper) count=60000 ;;
+        capture) count=350000 ;;
+    esac
+    "$work/iteration" "$count" "$mode"
+    lua5.4 benchmarks/iterator_calls.lua "$count" "$mode"
 done
 ```
